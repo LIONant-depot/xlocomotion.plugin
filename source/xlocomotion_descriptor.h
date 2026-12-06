@@ -65,6 +65,7 @@ namespace xlocomotion_desc
         , obj_member<"Unit",    &condition::m_Unit>
         )
     };
+    XPROPERTY_REG(condition)
 
     struct cell
     {
@@ -79,6 +80,7 @@ namespace xlocomotion_desc
         , obj_member<"B",         &cell::m_B, member_help<"Between: the upper end">>
         )
     };
+    XPROPERTY_REG(cell)
 
     struct state
     {
@@ -108,6 +110,7 @@ namespace xlocomotion_desc
         , obj_member<"Loop",        &state::m_bLoop>
         )
     };
+    XPROPERTY_REG(state)
 
     // A named marker -> the id the runtime signals (ponytail: a name hash; markers get stable ids with the timeline tracks)
     inline std::uint32_t MarkerId(std::string_view Name) noexcept
