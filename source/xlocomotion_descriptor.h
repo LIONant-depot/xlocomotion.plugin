@@ -138,7 +138,7 @@ namespace xlocomotion_desc
         float                       m_Length = 0;           // at its end: seconds
         st::while_closed            m_WhileClosed = st::while_closed::expire;
         std::vector<std::uint32_t>  m_BreakLock;            // state ids that may interrupt while the exit is closed
-        std::string                 m_Clip;                 // the pose source (a clip of the package by name; blend trees, matching sets come later)
+        std::uint64_t               m_Clip = 0;             // the pose source: a clip of the package, by its stable id (xanim_package_desc::ClipId); blend trees, matching sets later
         bool                        m_bLoop = true;
         XPROPERTY_DEF
         ( "State", state
@@ -154,7 +154,7 @@ namespace xlocomotion_desc
         , obj_member<"InterruptedBy", +[](state&, bool, std::string&) {}, member_flags<flags::DONT_SAVE>     // (shown only: the editor draws the states' names; BreakLock holds them)
                     , member_help<"States that may take over even while this one waits for its exit (a fall, a hit)">
                     , member_dynamic_flags<+[](const state& O) { xproperty::flags::type F{}; F.m_bDontShow = O.m_Exit == st::exit_kind::immediate; return F; }> >
-        , obj_member<"Clip",        &state::m_Clip, member_help<"The clip of the package the state plays (its name)">>
+        , obj_member<"Clip",        &state::m_Clip, member_help<"The clip of the package the state plays: pick it from the package's clips">>
         , obj_member<"Loop",        &state::m_bLoop, member_help<"The clip repeats while the state is active">>
         )
     };
