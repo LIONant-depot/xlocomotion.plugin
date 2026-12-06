@@ -139,6 +139,8 @@ namespace xlocomotion_desc
     };
     XPROPERTY_REG(rhythm_channel)
 
+    inline constexpr std::uint32_t start_pose_match_v = 0xFFFFFFFFu;     // StartInStep: the clip starts at its frame nearest the pose the character has (R236, step 7)
+
     struct state
     {
         std::uint32_t               m_Id = 0;
@@ -153,7 +155,7 @@ namespace xlocomotion_desc
         std::uint64_t               m_Clip = 0;             // the pose source: a clip of the package, by its stable id (xanim_package_desc::ClipId); blend trees, matching sets later
         bool                        m_bLoop = true;
         float                       m_BlendIn = 0.2f;       // seconds the switch into this state takes to settle (inertialization, R238)
-        std::uint32_t               m_StartInStep = 0;      // a rhythm channel's id: the clip starts at the phase the previous clip had on it; 0 = at its start
+        std::uint32_t               m_StartInStep = 0;      // a rhythm channel's id: the clip starts at the phase the previous clip had on it; 0 = at its start; start_pose_match_v: pose matched
         blend_how                   m_BlendHow = blend_how::inertialize;
         std::vector<blend_from>     m_BlendFrom;            // exceptions to BlendIn per state it comes from
         on_interrupt                m_WhenInterrupting = on_interrupt::blend;
@@ -174,7 +176,7 @@ namespace xlocomotion_desc
                     , member_dynamic_flags<+[](const state& O) { xproperty::flags::type F{}; F.m_bDontShow = O.m_Exit == st::exit_kind::immediate; return F; }> >
         , obj_member<"Clip",        &state::m_Clip, member_help<"The clip of the package the state plays: pick it from the package's clips">>
         , obj_member<"Loop",        &state::m_bLoop, member_help<"The clip repeats while the state is active">>
-        , obj_member<"StartInStep", &state::m_StartInStep, member_help<"Where the clip starts when the state is entered: at its start, or in step with a rhythm channel (the same phase of that foot the previous clip had, so the stride carries on)">>
+        , obj_member<"StartInStep", &state::m_StartInStep, member_help<"Where the clip starts when the state is entered: at its start, or in step with a rhythm channel (the same phase of that foot the previous clip had, so the stride carries on), or pose matched (the frame whose pose, and where it is heading, is nearest the character's now)">>
         , obj_member<"BlendIn",     &state::m_BlendIn, member_help<"Seconds the switch INTO this state takes to settle: the previous motion carries on and fades into this state's (inertialization). 0 = a cut">>
         , obj_member<"BlendHow",    &state::m_BlendHow, member_enum_span<blend_how_v>, member_help<"Inertialize (default): the previous motion carries on and fades out, from any pose. Crossfade: the previous clip keeps playing and is mixed into this one (very different poses: lying -> standing)">>
         , obj_member<"BlendFrom",   &state::m_BlendFrom, member_help<"Exceptions to Blend In: coming from these states the blend takes its own time (a landing from a fall, faster)">>

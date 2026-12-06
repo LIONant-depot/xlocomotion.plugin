@@ -23,6 +23,7 @@
 #include "plugins/xanim_package.plugin/source/xanim_package_descriptor.h"    // the package's clips (names and stable ids) for the clip picker
 #include "dependencies/xAnimation/source/blend/xanimation_inertialize.h"
 #include "dependencies/xAnimation/source/motion/xanimation_rhythm.h"
+#include "dependencies/xAnimation/source/motion/xanimation_pose_match.h"
 #include "source/Tools/Editor/xeditor_bone_field.h"
 #include <map>
 #include "../xlocomotion_descriptor.h"
@@ -160,6 +161,8 @@ namespace xlocomotion_editor
         xfade                                       m_XFade;                // the preview's crossfade (Blend How: Crossfade)
         bool                                        m_bInStep = false;  // the active state started in step with a rhythm channel   // the active state's clip time at its entry (start in step); clip time = time in state + this
         std::map<std::uint64_t, xanimation::rhythm::track> m_Tracks;     // (clip << 32 | bone name hash) -> the channel baked over the clip
+        std::map<int, std::vector<std::vector<xmath::fvec3>>> m_Poses;   // clip -> each frame's grounded bone positions (pose match)
+        float                                       m_MatchError = -1;  // the active state started pose matched: its error (m, RMS); -1: it did not
         std::function<void(xproperty::inspector&, const xproperty::type::object&, void*, std::string_view, const xproperty::any&, bool&)> m_OnDescCustom;
         std::string                                 m_PreviewNote;
 
@@ -275,7 +278,7 @@ namespace xlocomotion_editor
             auto* pD = Desc();
             m_Table = pD ? pD->ToTable() : st::table{};
             m_RT.Begin(m_Table); m_Snap.Init(m_Table); SyncInputs();
-            m_Trace.clear(); m_Snaps.clear(); m_Fired.clear(); m_iInspect = -1; m_Acc = 0; ++m_TableRev; m_Play = play::stopped; m_ClipOffset = 0; m_bInStep = false; m_bBlendCut = false; m_RT.m_BlendLeft = 0; m_XFade.m_bActive = false;
+            m_Trace.clear(); m_Snaps.clear(); m_Fired.clear(); m_iInspect = -1; m_Acc = 0; ++m_TableRev; m_Play = play::stopped; m_ClipOffset = 0; m_bInStep = false; m_MatchError = -1; m_bBlendCut = false; m_RT.m_BlendLeft = 0; m_XFade.m_bActive = false;
         }
         void Start(play P) noexcept { Stop(); m_Play = P; }
 
@@ -392,6 +395,22 @@ namespace xlocomotion_editor
             }
             return &(m_Tracks[Key] = xanimation::rhythm::track::FromContacts(xanimation::FindContacts(P, Clip.m_FPS), Clip.m_FPS, int(Clip.m_nFrames), Clip.m_bLoop));
         }
+        // A clip's frames as grounded bone positions (forward kinematics, the root's ground point removed): what pose match compares
+        const std::vector<std::vector<xmath::fvec3>>* ClipPoses(int c) noexcept
+        {
+            auto* pP = Package(); auto* pSk = m_SkeletonRef.empty() ? nullptr : xresource::g_Mgr.getResource(m_SkeletonRef);
+            if (!pP || !pSk || c < 0 || pP->m_nBones != pSk->getBones().size()) return nullptr;
+            if (auto it = m_Poses.find(c); it != m_Poses.end()) return &it->second;
+            const auto& Clip = pP->getClips()[c]; auto Bones = pSk->getBones();
+            auto& Out = m_Poses[c]; Out.resize(std::size_t(std::max(0, int(Clip.m_nFrames)))); std::vector<xmath::fmat4> Wd(Bones.size());
+            for (int f = 0; f < int(Clip.m_nFrames); ++f)
+            {
+                const auto F = pP->getClipFrame(c, f); auto& P = Out[std::size_t(f)]; P.resize(Bones.size());
+                for (std::size_t i = 0; i < Bones.size(); ++i) { const auto L = F[i].toMatrix(); Wd[i] = Bones[i].m_iParent < 0 ? L : Wd[Bones[i].m_iParent] * L; P[i] = Wd[i].TransformPosition(xmath::fvec3(0, 0, 0)); }
+                xanimation::pose_match::Grounded(P);
+            }
+            return &Out;
+        }
         const ld::rhythm_channel* Rhythm(std::uint32_t Id) noexcept { auto* pD = Desc(); if (pD && Id) for (auto& R : pD->m_Rhythms) if (R.m_Id == Id) return &R; return nullptr; }
 
         // A Blend In exception's From: one of the other states
@@ -413,10 +432,12 @@ namespace xlocomotion_editor
             auto* pD = Desc(); if (!pD || m_Sel.m_Row < 0 || m_Sel.m_Row >= int(pD->m_States.size())) return;
             const int Row = m_Sel.m_Row; const auto Cur = pD->m_States[Row].m_StartInStep; const auto* pR = Rhythm(Cur);
             ImGui::SetNextItemWidth(-1);
-            if (!ImGui::BeginCombo("##instep", !Cur ? "at the clip's start" : pR ? ("in step with " + pR->m_Name).c_str() : "(a channel the subject no longer has)")) return;
+            if (!ImGui::BeginCombo("##instep", !Cur ? "at the clip's start" : Cur == ld::start_pose_match_v ? "pose matched" : pR ? ("in step with " + pR->m_Name).c_str() : "(a channel the subject no longer has)")) return;
             const auto Set = [&](std::uint32_t Id) { Edit("Start in step", [&](ld::descriptor& D) { D.m_States[Row].m_StartInStep = Id; }); };
             if (ImGui::Selectable("at the clip's start", !Cur)) Set(0);
             for (auto& R : pD->m_Rhythms) if (ImGui::Selectable(("in step with " + R.m_Name).c_str(), R.m_Id == Cur)) { Set(R.m_Id); break; }
+            if (ImGui::Selectable("pose matched", Cur == ld::start_pose_match_v)) Set(ld::start_pose_match_v);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The clip starts at its frame whose pose - and where it is heading - is nearest the character's at the switch");
             if (pD->m_Rhythms.empty()) ImGui::TextDisabled("No rhythm channels: add them in the Descriptor panel (Rhythms)");
             ImGui::EndCombo();
         }
@@ -434,7 +455,7 @@ namespace xlocomotion_editor
             // entered a state: its clip starts at its start, or in step with a rhythm channel (the phase the previous clip had on it)
             if (m_RT.m_Active != Before)
             {
-                m_ClipOffset = 0; m_bInStep = false;
+                m_ClipOffset = 0; m_bInStep = false; m_MatchError = -1;
                 const int si = pD->FindState(m_RT.m_Active);
                 m_bBlendCut = si >= 0 && bWasBlending && pD->m_States[si].m_WhenInterrupting == ld::on_interrupt::cut;
                 m_RT.m_BlendLeft = si < 0 || m_bBlendCut ? 0 : pD->m_States[si].BlendTime(Before);     // the table's "wait" reads it
@@ -442,6 +463,16 @@ namespace xlocomotion_editor
                     if (const auto *pOld = Track(ClipOf(Before), *pR), *pNew = Track(ClipOf(m_RT.m_Active), *pR); pOld && pNew)
                         if (const float Ph = pOld->Phase(float(T0 + tick_dt_v)); Ph >= 0)
                             if (const float t = pNew->TimeInStep(Ph, pOld->Period(float(T0 + tick_dt_v))); t >= 0) { m_ClipOffset = t; m_bInStep = true; }
+                // pose matched: the previous clip's pose at the switch (and its next frame: where it is heading) searched in the new clip
+                if (si >= 0 && pD->m_States[si].m_StartInStep == ld::start_pose_match_v)
+                    if (const auto *pOld = ClipPoses(ClipOf(Before)), *pNew = ClipPoses(ClipOf(m_RT.m_Active)); pOld && pNew && !pOld->empty())
+                    {
+                        const auto& OC = Package()->getClips()[ClipOf(Before)]; const int n = int(pOld->size()); const int bi = pD->FindState(Before);
+                        const bool bLoop = bi >= 0 && pD->m_States[bi].m_bLoop; int f = int(std::lround((T0 + tick_dt_v) * OC.m_FPS));
+                        f = bLoop ? ((f % n) + n) % n : std::clamp(f, 0, n - 1); const int f1 = bLoop ? (f + 1) % n : std::min(f + 1, n - 1);
+                        const auto& NC = Package()->getClips()[ClipOf(m_RT.m_Active)];
+                        if (const auto M = xanimation::pose_match::Best(*pNew, NC.m_FPS, pD->m_States[si].m_bLoop, (*pOld)[std::size_t(f)], (*pOld)[std::size_t(f1)]); M.m_Frame >= 0) { m_ClipOffset = M.m_Time; m_MatchError = M.m_Error; }
+                    }
             }
             // the clip's events crossed this tick (state instance time on the clip's own clock); a named exit opens on its marker
             std::string Fired;
@@ -950,7 +981,7 @@ namespace xlocomotion_editor
             m_Preview.ReleaseMaterials();
             xresource::g_Mgr.ReleaseRef(m_GeomRef); xresource::g_Mgr.ReleaseRef(m_SkeletonRef); xresource::g_Mgr.ReleaseRef(m_PackageRef);
             m_GeomRef.clear(); m_SkeletonRef.clear(); m_PackageRef.clear();
-            std::copy(Want, Want + 3, m_Loaded); m_PreviewNote.clear(); m_Tracks.clear();
+            std::copy(Want, Want + 3, m_Loaded); m_PreviewNote.clear(); m_Tracks.clear(); m_Poses.clear();
             if (!Want[0]) { m_PreviewNote = "No Preview mesh: set the subject's Preview in the Descriptor panel."; return; }
             m_GeomRef.m_Instance = pD->m_Preview.m_Instance;
             auto* pGeom = xresource::g_Mgr.getResource(m_GeomRef);
@@ -1127,7 +1158,7 @@ namespace xlocomotion_editor
             if (m_S.m_Play == session::play::stopped) m_S.Start(session::play::paused);
             m_S.m_Play = session::play::paused; m_S.m_iInspect = -1;
             for (int k = 0; k < n; ++k) m_S.Step();
-            return std::format("tick {}: {} ({:.2f} s, exit {}{}{}{})", m_S.m_Trace.size(), m_S.StateName(m_S.m_RT.m_Active), m_S.m_RT.m_TimeInState, m_S.m_RT.m_bExitOpen ? "open" : "closed", m_S.m_RT.m_BlendLeft > 0 ? std::format(", switch blend {:.2f} s left", m_S.m_RT.m_BlendLeft) : std::string{}, m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : m_S.m_XFade.m_bActive ? std::format(", crossfading {:.2f} of {:.2f} s", m_S.m_XFade.m_Elapsed, m_S.m_XFade.m_Time) : std::string{}, m_S.m_bInStep ? std::format(", clip from {:.2f} s (in step)", m_S.m_ClipOffset) : std::string{});
+            return std::format("tick {}: {} ({:.2f} s, exit {}{}{}{})", m_S.m_Trace.size(), m_S.StateName(m_S.m_RT.m_Active), m_S.m_RT.m_TimeInState, m_S.m_RT.m_bExitOpen ? "open" : "closed", m_S.m_RT.m_BlendLeft > 0 ? std::format(", switch blend {:.2f} s left", m_S.m_RT.m_BlendLeft) : std::string{}, m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : m_S.m_XFade.m_bActive ? std::format(", crossfading {:.2f} of {:.2f} s", m_S.m_XFade.m_Elapsed, m_S.m_XFade.m_Time) : std::string{}, m_S.m_bInStep ? std::format(", clip from {:.2f} s (in step)", m_S.m_ClipOffset) : m_S.m_MatchError >= 0 ? std::format(", clip from {:.2f} s (pose matched, {:.1f} cm off)", m_S.m_ClipOffset, m_S.m_MatchError * 100) : std::string{});
         }
         case kind::trace:   return m_S.m_Trace.empty() ? "{}" : st::DecisionTraceJson(m_S.m_Table, m_S.m_Trace.back());
         case kind::rhythm:
