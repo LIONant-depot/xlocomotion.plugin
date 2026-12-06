@@ -93,7 +93,7 @@ namespace xlocomotion_editor
         {
             if (m_Kind == kind::input) { m_hA = m_Parser.addOption("Name", "The input's name", true, 1); m_hB = m_Parser.addOption("Value", "Its value (a bool: 0 / 1); 'off' ends the override", true, 1); }
             if (m_Kind == kind::step)  m_hA = m_Parser.addOption("Ticks", "Simulation ticks to run (default 1)", false, 1);
-            if (m_Kind == kind::select) { m_hA = m_Parser.addOption("State", "The state's name", false, 1); m_hB = m_Parser.addOption("Input", "Its condition on this input (or, without -State, the input itself)", false, 1); m_hC = m_Parser.addOption("Exit", "1: its exit cell", false, 1); m_hD = m_Parser.addOption("Output", "Its value of this output (or, without -State, the output itself)", false, 1); }
+            if (m_Kind == kind::select) { m_hA = m_Parser.addOption("State", "The state's name", false, 1); m_hB = m_Parser.addOption("Input", "Its condition on this input (or, without -State, the input itself)", false, 1); m_hC = m_Parser.addOption("Exit", "1: its exit cell", false, 1); }
         }
         std::string Query() noexcept override;
     };
@@ -138,7 +138,7 @@ namespace xlocomotion_editor
         std::vector<float>                          m_OverrideValue;
 
         // the selection: always a state (the row); in it, a condition cell, the exit cell, or an input's header
-        struct selection { int m_Row = 0; int m_Input = -1; bool m_bExit = false; bool m_bHeader = false; bool m_bOutput = false; bool operator==(const selection&) const = default; };     // m_bOutput: m_Input is an output's index
+        struct selection { int m_Row = 0; int m_Input = -1; bool m_bExit = false; bool m_bHeader = false; bool operator==(const selection&) const = default; };
         selection                                   m_Sel;
         selection                                   m_EditKey{ -1 };    // the cell the inline temporaries belong to
         float                                       m_EditA = 0, m_EditB = 0;
@@ -228,7 +228,7 @@ namespace xlocomotion_editor
             if (m_Table.Find(m_RT.m_Active) < 0) m_RT.Begin(m_Table);
             ++m_TableRev;
             if (m_Sel.m_Row >= int(pD->m_States.size())) m_Sel = { std::max(0, int(pD->m_States.size()) - 1) };
-            if (m_Sel.m_Input >= int(m_Sel.m_bOutput ? pD->m_Outputs.size() : pD->m_Inputs.size())) m_Sel.m_Input = -1, m_Sel.m_bHeader = false, m_Sel.m_bOutput = false;
+            if (m_Sel.m_Input >= int(pD->m_Inputs.size())) m_Sel.m_Input = -1, m_Sel.m_bHeader = false;
         }
 
         xanim_package::anim_package* Package() noexcept { return m_PackageRef.empty() ? nullptr : xresource::g_Mgr.getResource(m_PackageRef); }
@@ -515,57 +515,6 @@ namespace xlocomotion_editor
             m_Sel.m_Input = -1; m_Sel.m_bHeader = false;
         }
 
-        int FindOut(const ld::state& S, std::uint32_t OutputId) const noexcept { for (int k = 0; k < int(S.m_Outputs.size()); ++k) if (S.m_Outputs[k].m_Output == OutputId) return k; return -1; }
-        void SetOutput(int Row, std::uint32_t OutputId, std::optional<float> V) noexcept
-        {
-            Edit(V ? "Set output" : "Clear output", [&](ld::descriptor& D)
-            {
-                auto& Vs = D.m_States[Row].m_Outputs; const int k = FindOut(D.m_States[Row], OutputId);
-                if (!V) { if (k >= 0) Vs.erase(Vs.begin() + k); return; }
-                if (k >= 0) Vs[k].m_Value = *V; else Vs.push_back({ OutputId, *V });
-            });
-        }
-        void OutputEditor(int Row, int o) noexcept
-        {
-            auto* pD = Desc(); auto& Out = pD->m_Outputs[o]; auto& S = pD->m_States[Row];
-            const int k = FindOut(S, Out.m_Id);
-            if (!(m_EditKey == m_Sel)) { m_EditKey = m_Sel; m_EditA = k >= 0 ? S.m_Outputs[k].m_Value : Out.m_Default; }
-            if (IsBool(Out.m_Type) || Out.m_Type == st::value_type::enumeration)
-            {
-                const int Cur = k < 0 ? -1 : int(S.m_Outputs[k].m_Value);
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-                if (!ImGui::BeginCombo("##out", k < 0 ? "-" : ValueText(Out.m_Type, Out.m_Names, float(Cur)).c_str())) return;
-                if (ImGui::Selectable("- (its default)", k < 0)) { SetOutput(Row, Out.m_Id, std::nullopt); ImGui::EndCombo(); return; }
-                const int n = IsBool(Out.m_Type) ? 2 : int(Out.m_Names.size());
-                for (int v = 0; v < n; ++v) if (ImGui::Selectable(ValueText(Out.m_Type, Out.m_Names, float(IsBool(Out.m_Type) ? 1 - v : v)).c_str(), Cur == (IsBool(Out.m_Type) ? 1 - v : v))) { SetOutput(Row, Out.m_Id, float(IsBool(Out.m_Type) ? 1 - v : v)); break; }
-                ImGui::EndCombo();
-                return;
-            }
-            ImGui::SetNextItemWidth(std::max(30.0f, ImGui::GetContentRegionAvail().x - (k >= 0 ? ImGui::GetFrameHeight() + 2 : 0)));
-            if (Out.m_Type == st::value_type::integer) { int I = int(m_EditA); if (ImGui::DragInt("##out", &I, 0.1f)) m_EditA = float(I); }
-            else ImGui::DragFloat("##out", &m_EditA, 0.01f, 0, 0, Out.m_Unit.empty() ? "%g" : ("%g " + Out.m_Unit).c_str());
-            if (ImGui::IsItemDeactivatedAfterEdit()) { SetOutput(Row, Out.m_Id, m_EditA); return; }
-            if (k >= 0) { ImGui::SameLine(0, 2); if (ImGui::Button("x", ImVec2(ImGui::GetFrameHeight(), 0))) SetOutput(Row, Out.m_Id, std::nullopt); if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Clear", "This state no longer sets it: the output keeps its default" }); }
-        }
-        void AddOutput(int At) noexcept
-        {
-            Edit("Add output", [&](ld::descriptor& D) { ld::output O; O.m_Id = D.m_NextId++; O.m_Name = std::format("Output {}", O.m_Id); D.m_Outputs.insert(D.m_Outputs.begin() + std::clamp(At, 0, int(D.m_Outputs.size())), O); });
-            m_Sel.m_Input = std::clamp(At, 0, int(Desc()->m_Outputs.size()) - 1); m_Sel.m_bHeader = true; m_Sel.m_bOutput = true; m_Sel.m_bExit = false;
-        }
-        void DeleteOutput(int o) noexcept
-        {
-            Edit("Delete output", [&](ld::descriptor& D) { const auto Id = D.m_Outputs[o].m_Id; D.m_Outputs.erase(D.m_Outputs.begin() + o); for (auto& S : D.m_States) std::erase_if(S.m_Outputs, [&](auto& V) { return V.m_Output == Id; }); });
-            m_Sel.m_Input = -1; m_Sel.m_bHeader = false; m_Sel.m_bOutput = false;
-        }
-        // The outputs' values now: the run's active state (or the inspected tick's), stopped: the selected state's
-        std::vector<float> OutputsNow() noexcept
-        {
-            auto* pD = Desc(); if (!pD) return {};
-            std::uint32_t Id = 0;
-            if (m_Play == play::stopped) { if (m_Sel.m_Row >= 0 && m_Sel.m_Row < int(pD->m_States.size())) Id = pD->m_States[m_Sel.m_Row].m_Id; }
-            else { const auto* pT = Shown(); Id = pT ? pT->m_After : m_RT.m_Active; }
-            return st::Outputs(m_Table, Id);
-        }
 
         void RenderConditions() noexcept
         {
@@ -578,23 +527,19 @@ namespace xlocomotion_editor
             if (pT) Winner = pD->FindState(pT->m_After);
             else for (int i = 0; i < int(m_Table.m_States.size()) && Winner < 0; ++i) { bool b = true; for (auto& C : m_Table.m_States[i].m_When) b &= C.m_Input < int(Snap.m_Values.size()) && st::CellHolds(C, Snap); if (b) Winner = i; }
 
-            const int nIn = int(pD->m_Inputs.size()), nOut = int(pD->m_Outputs.size());
-            if (!ImGui::BeginTable("##conds", 4 + nIn + nOut, ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit)) return;
+            const int nIn = int(pD->m_Inputs.size());
+            if (!ImGui::BeginTable("##conds", 3 + nIn, ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit)) return;
             ImGui::TableSetupScrollFreeze(2, 2);
             const auto ColW = [](const std::string& Header) { return std::max(90.0f, ImGui::CalcTextSize(Header.c_str()).x + 16); };
             ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed, 100);
             ImGui::TableSetupColumn("Exit", ImGuiTableColumnFlags_WidthFixed, 115);
             for (int c = 0; c < nIn; ++c) ImGui::TableSetupColumn(pD->m_Inputs[c].m_Name.c_str(), ImGuiTableColumnFlags_WidthFixed, ColW(pD->m_Inputs[c].m_Name + " (" + pD->m_Inputs[c].m_Unit + ")"));
             ImGui::TableSetupColumn("##add", ImGuiTableColumnFlags_WidthFixed, 26);
-            for (int o = 0; o < nOut; ++o) ImGui::TableSetupColumn(pD->m_Outputs[o].m_Name.c_str(), ImGuiTableColumnFlags_WidthFixed, ColW(pD->m_Outputs[o].m_Name + " (" + pD->m_Outputs[o].m_Unit + ")"));
-            ImGui::TableSetupColumn("##addout", ImGuiTableColumnFlags_WidthFixed, 26);
 
             // the group row: which columns are conditions (on the inputs) and which are what the state sets (its outputs)
             ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
             ImGui::TableSetColumnIndex(2); ImGui::TextDisabled("Conditions");
             if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Conditions", "One column per input (a value a script returns). A cell tests it: green while true, red while false. A state can win only when all its cells are green" });
-            ImGui::TableSetColumnIndex(3 + nIn); ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(190, 160, 240, 255)); ImGui::TextUnformatted("Sets"); ImGui::PopStyleColor();
-            if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Outputs", "Values the winning state gives the game while it is active, e.g. the character's top speed in that state or how long its animation blends in. An empty cell: the output's default" });
             // headers: an input's header selects the input (Local Props shows it); right-click for add / delete
             ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
             ImGui::TableSetColumnIndex(1); ImGui::TableHeader("Exit");
@@ -605,8 +550,8 @@ namespace xlocomotion_editor
             {
                 auto& In = pD->m_Inputs[c]; ImGui::TableSetColumnIndex(2 + c); ImGui::PushID(1000 + c);
                 ImGui::TableHeader(In.m_Unit.empty() ? In.m_Name.c_str() : std::format("{} ({})", In.m_Name, In.m_Unit).c_str());
-                if (ImGui::IsItemClicked()) { m_Sel.m_Input = c; m_Sel.m_bHeader = true; m_Sel.m_bExit = false; m_Sel.m_bOutput = false; }
-                if (m_Sel.m_bHeader && !m_Sel.m_bOutput && m_Sel.m_Input == c) ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), blue_v, 2.0f, ImDrawFlags_None, 2.0f);
+                if (ImGui::IsItemClicked()) { m_Sel.m_Input = c; m_Sel.m_bHeader = true; m_Sel.m_bExit = false; }
+                if (m_Sel.m_bHeader && m_Sel.m_Input == c) ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), blue_v, 2.0f, ImDrawFlags_None, 2.0f);
                 if (ImGui::BeginPopupContextItem("##hdr"))
                 {
                     if (ImGui::MenuItem("Add input before")) AddInput(c);
@@ -620,29 +565,6 @@ namespace xlocomotion_editor
             ImGui::TableSetColumnIndex(2 + nIn);
             if (ImGui::SmallButton("+##input")) AddInput(nIn);
             if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Add input", "A new input: a value a script function returns (a speed, an intent, a door's angle); its conditions go in its column" });
-            // outputs: values the winning state sets (the game reads them); their headers are tinted
-            for (int o = 0; o < nOut; ++o)
-            {
-                auto& Out = pD->m_Outputs[o]; ImGui::TableSetColumnIndex(3 + nIn + o); ImGui::PushID(2000 + o);
-                ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(190, 160, 240, 255));
-                ImGui::TableHeader((Out.m_Unit.empty() ? Out.m_Name : std::format("{} ({})", Out.m_Name, Out.m_Unit)).c_str());
-                ImGui::PopStyleColor();
-                if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Output", "A value the winning state sets (the game reads it); a state that leaves it empty gives its default" });
-                if (ImGui::IsItemClicked()) { m_Sel.m_Input = o; m_Sel.m_bHeader = true; m_Sel.m_bExit = false; m_Sel.m_bOutput = true; }
-                if (m_Sel.m_bHeader && m_Sel.m_bOutput && m_Sel.m_Input == o) ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), blue_v, 2.0f, ImDrawFlags_None, 2.0f);
-                if (ImGui::BeginPopupContextItem("##ohdr"))
-                {
-                    if (ImGui::MenuItem("Add output before")) AddOutput(o);
-                    if (ImGui::MenuItem("Add output after")) AddOutput(o + 1);
-                    if (ImGui::MenuItem("Delete output")) DeleteOutput(o);
-                    ImGui::EndPopup();
-                }
-                ImGui::PopID();
-                if (o >= int(pD->m_Outputs.size())) break;
-            }
-            ImGui::TableSetColumnIndex(3 + nIn + nOut);
-            if (ImGui::SmallButton("+##output")) AddOutput(nOut);
-            if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Add output", "A new output: a value each state can set while it wins (a max speed, a blend time, a door's motor force)" });
 
             for (int i = 0; i < int(pD->m_States.size()); ++i)
             {
@@ -699,22 +621,10 @@ namespace xlocomotion_editor
                         st::cell Cell{ c, S.m_Conditions[k].m_Op, S.m_Conditions[k].m_A, S.m_Conditions[k].m_B };
                         ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, st::CellHolds(Cell, Snap) ? green_v : red_v);
                     }
-                    const bool bSel = m_Sel.m_Row == i && m_Sel.m_Input == c && !m_Sel.m_bHeader && !m_Sel.m_bExit && !m_Sel.m_bOutput;
+                    const bool bSel = m_Sel.m_Row == i && m_Sel.m_Input == c && !m_Sel.m_bHeader && !m_Sel.m_bExit;
                     if (CellArea("##cell", bSel, Min, Max)) SelectCell({ i, c });
                     if (bSel) { ImGui::SetCursorScreenPos(Min); const auto nBefore = pD->m_States.size(); ConditionEditor(i, c); bChanged = Desc() != pD || pD->m_States.size() != nBefore; }
                     else if (k >= 0) CellText(Min, CondText(S.m_Conditions[k], In));
-                    ImGui::PopID();
-                }
-                // one cell per output: the value this state sets (empty: the output's default)
-                for (int o = 0; o < nOut && !bChanged; ++o)
-                {
-                    ImGui::TableSetColumnIndex(3 + nIn + o); ImGui::PushID(3000 + o);
-                    const auto& Out = pD->m_Outputs[o];
-                    const int k = FindOut(S, Out.m_Id);
-                    const bool bSel = m_Sel.m_Row == i && m_Sel.m_Input == o && m_Sel.m_bOutput && !m_Sel.m_bHeader;
-                    if (CellArea("##ocell", bSel, Min, Max)) SelectCell({ i, o, false, false, true });
-                    if (bSel) { ImGui::SetCursorScreenPos(Min); const auto nBefore = pD->m_States.size(); OutputEditor(i, o); bChanged = Desc() != pD || pD->m_States.size() != nBefore; }
-                    else if (k >= 0) CellText(Min, ValueText(Out.m_Type, Out.m_Names, S.m_Outputs[k].m_Value, Out.m_Unit), IM_COL32(200, 180, 245, 255));
                     ImGui::PopID();
                 }
                 ImGui::PopID();
@@ -748,7 +658,7 @@ namespace xlocomotion_editor
                 if (ImGui::Checkbox("##ov", &bOv)) { m_Override[i] = bOv; if (bOv) m_OverrideValue[i] = In.m_Default; }
                 if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Override", "On: you set the value (this preview only, never saved). Off: the value the input's script returns" });
                 ImGui::TableSetColumnIndex(1);
-                if (ImGui::Selectable(In.m_Name.c_str(), m_Sel.m_bHeader && !m_Sel.m_bOutput && m_Sel.m_Input == i)) { m_Sel.m_Input = i; m_Sel.m_bHeader = true; m_Sel.m_bExit = false; m_Sel.m_bOutput = false; }
+                if (ImGui::Selectable(In.m_Name.c_str(), m_Sel.m_bHeader && m_Sel.m_Input == i)) { m_Sel.m_Input = i; m_Sel.m_bHeader = true; m_Sel.m_bExit = false; }
                 ImGui::TableSetColumnIndex(2);
                 if (m_Override[i])
                 {
@@ -771,19 +681,6 @@ namespace xlocomotion_editor
                 }
                 ImGui::PopID();
             }
-            // the outputs: what the state shown sets (read-only here: they are set in the table's output columns)
-            const auto Outs = OutputsNow();
-            for (int o = 0; o < int(pD->m_Outputs.size()) && o < int(Outs.size()); ++o)
-            {
-                auto& Out = pD->m_Outputs[o]; ImGui::TableNextRow(); ImGui::PushID(5000 + o);
-                ImGui::TableSetColumnIndex(1);
-                ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(190, 160, 240, 255));
-                if (ImGui::Selectable(("Sets " + Out.m_Name).c_str(), m_Sel.m_bHeader && m_Sel.m_bOutput && m_Sel.m_Input == o)) { m_Sel.m_Input = o; m_Sel.m_bHeader = true; m_Sel.m_bExit = false; m_Sel.m_bOutput = true; }
-                ImGui::PopStyleColor();
-                ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(ValueText(Out.m_Type, Out.m_Names, Outs[o], Out.m_Unit).c_str());
-                if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Output", "What the state shown sets (running: the active state; stopped: the selected one). Set it in the table's output column" });
-                ImGui::PopID();
-            }
             ImGui::EndTable();
         }
 
@@ -799,20 +696,18 @@ namespace xlocomotion_editor
         void RenderLocalProps() noexcept
         {
             auto* pD = Desc(); if (!pD || pD->m_States.empty() && pD->m_Inputs.empty()) { ImGui::TextDisabled("Nothing selected."); return; }
-            const bool bOutput = m_Sel.m_bHeader && m_Sel.m_bOutput && m_Sel.m_Input >= 0 && m_Sel.m_Input < int(pD->m_Outputs.size());
-            const bool bInput = !bOutput && m_Sel.m_bHeader && m_Sel.m_Input >= 0 && m_Sel.m_Input < int(pD->m_Inputs.size());
-            if (!bInput && !bOutput && (m_Sel.m_Row < 0 || m_Sel.m_Row >= int(pD->m_States.size()))) { ImGui::TextDisabled("Nothing selected."); return; }
-            const selection Key = bInput || bOutput ? selection{ -1, m_Sel.m_Input, false, true, bOutput } : selection{ m_Sel.m_Row };
+            const bool bInput = m_Sel.m_bHeader && m_Sel.m_Input >= 0 && m_Sel.m_Input < int(pD->m_Inputs.size());
+            if (!bInput && (m_Sel.m_Row < 0 || m_Sel.m_Row >= int(pD->m_States.size()))) { ImGui::TextDisabled("Nothing selected."); return; }
+            const selection Key = bInput ? selection{ -1, m_Sel.m_Input, false, true } : selection{ m_Sel.m_Row };
             if (!(Key == m_LocalBound))
             {
                 m_LocalBound = Key; m_LocalBefore = Snapshot();
-                if (bOutput) m_LocalInspector.BindObject(*xproperty::getObject(pD->m_Outputs[m_Sel.m_Input]), &pD->m_Outputs[m_Sel.m_Input]);
-                else if (bInput) m_LocalInspector.BindObject(*xproperty::getObject(pD->m_Inputs[m_Sel.m_Input]), &pD->m_Inputs[m_Sel.m_Input]);
+                if (bInput) m_LocalInspector.BindObject(*xproperty::getObject(pD->m_Inputs[m_Sel.m_Input]), &pD->m_Inputs[m_Sel.m_Input]);
                 else        m_LocalInspector.BindObject(*xproperty::getObject(pD->m_States[m_Sel.m_Row]), &pD->m_States[m_Sel.m_Row]);
                 m_LocalInspector.m_Inspector.m_OnChangeEvent.m_Delegates.clear();
                 m_LocalInspector.m_Inspector.m_OnChangeEvent.Register<&session::OnLocalChange>(*this);
             }
-            ImGui::TextDisabled(bOutput ? "Output: %s" : bInput ? "Input: %s" : "State: %s", bOutput ? pD->m_Outputs[m_Sel.m_Input].m_Name.c_str() : bInput ? pD->m_Inputs[m_Sel.m_Input].m_Name.c_str() : pD->m_States[m_Sel.m_Row].m_Name.c_str());
+            ImGui::TextDisabled(bInput ? "Input: %s" : "State: %s", bInput ? pD->m_Inputs[m_Sel.m_Input].m_Name.c_str() : pD->m_States[m_Sel.m_Row].m_Name.c_str());
             m_LocalInspector.Show();
         }
 
@@ -980,9 +875,7 @@ namespace xlocomotion_editor
             if (m_S.m_Play == session::play::stopped) m_S.Start(session::play::paused);
             m_S.m_Play = session::play::paused; m_S.m_iInspect = -1;
             for (int k = 0; k < n; ++k) m_S.Step();
-            std::string Outs; const auto V = st::Outputs(m_S.m_Table, m_S.m_RT.m_Active);
-            for (int o = 0; o < int(pD->m_Outputs.size()) && o < int(V.size()); ++o) Outs += std::format("{}{}={}", Outs.empty() ? "; outputs: " : ", ", pD->m_Outputs[o].m_Name, ValueText(pD->m_Outputs[o].m_Type, pD->m_Outputs[o].m_Names, V[o]));
-            return std::format("tick {}: {} ({:.2f} s, exit {}){}", m_S.m_Trace.size(), m_S.StateName(m_S.m_RT.m_Active), m_S.m_RT.m_TimeInState, m_S.m_RT.m_bExitOpen ? "open" : "closed", Outs);
+            return std::format("tick {}: {} ({:.2f} s, exit {})", m_S.m_Trace.size(), m_S.StateName(m_S.m_RT.m_Active), m_S.m_RT.m_TimeInState, m_S.m_RT.m_bExitOpen ? "open" : "closed");
         }
         case kind::trace:   return m_S.m_Trace.empty() ? "{}" : st::DecisionTraceJson(m_S.m_Table, m_S.m_Trace.back());
         case kind::stop:    m_S.Stop(); std::fill(m_S.m_Override.begin(), m_S.m_Override.end(), char(0)); return "stopped";
@@ -995,10 +888,6 @@ namespace xlocomotion_editor
             for (int k = 0; k < int(pD->m_Inputs.size()); ++k) if (pD->m_Inputs[k].m_Name == B) i = k;
             if (!A.empty() && r < 0) return "LocoSelect: no state named " + A;
             if (!B.empty() && i < 0) return "LocoSelect: no input named " + B;
-            std::string Ou; GetArg(m_Parser, m_hD, Ou); int o = -1;
-            for (int k = 0; k < int(pD->m_Outputs.size()); ++k) if (pD->m_Outputs[k].m_Name == Ou) o = k;
-            if (!Ou.empty() && o < 0) return "LocoSelect: no output named " + Ou;
-            if (o >= 0) { m_S.m_Sel = { r < 0 ? m_S.m_Sel.m_Row : r, o, false, r < 0, true }; return "selected output " + Ou; }
             if (r < 0) { if (i < 0) return "LocoSelect: name a state or an input"; m_S.m_Sel.m_Input = i; m_S.m_Sel.m_bHeader = true; m_S.m_Sel.m_bExit = false; return "selected input " + B; }
             m_S.m_Sel = { r, i, C == "1" && i < 0, false };
             return "selected " + A + (i >= 0 ? ", its condition on " + B : C == "1" ? ", its exit" : "");
