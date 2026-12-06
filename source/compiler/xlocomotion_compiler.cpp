@@ -4,6 +4,8 @@
 #include "../xlocomotion.h"
 #include "plugins/xragdoll.plugin/source/xragdoll.h"
 #include "dependencies/xAnimation/source/adapters/xanimation_clip_tracker.h"
+#include "plugins/xanim_package.plugin/source/xanim_package_descriptor.h"
+#include "dependencies/xstrtool/source/xstrtool.h"
 
 #include "dependencies/xproperty/source/xcore/my_properties.cpp"
 #include "dependencies/xmath/source/bridge/xmath_to_xproperty.h"
@@ -40,11 +42,19 @@ namespace xlocomotion_compiler
             }
             displayProgressBar("Loading Descriptor", 1);
 
-            // no trained controller (a Locomotion of states only: a door, a car, a walker on clips): an empty controller
+            // the state table as the game runs it (states.txt, xlocomotion::states): the decision table + per state what plays
+            std::vector<std::pair<std::string, std::string>> Files;
+            if (!m_Descriptor.m_States.empty())
+            {
+                std::string Txt;
+                if (auto Err = StatesText(Txt); Err) return Err;
+                Files.push_back({ xlocomotion::states_file_v, std::move(Txt) });
+            }
+
+            // no trained controller (a Locomotion of states only: a door, a car, a walker on clips)
             if (m_Descriptor.m_Bundle.empty())
             {
-                m_Final.Kill(); m_Final.m_pFiles = new xlocomotion::file[1]; m_Final.m_pData = new std::uint8_t[1];      // (counts stay 0)
-                m_Final.m_Contract = xlocomotion::controller::contract_version_v;
+                Pack(Files, 0);
                 for (auto& T : m_Target)
                 {
                     if (!T.m_bValid) continue;
@@ -73,7 +83,6 @@ namespace xlocomotion_compiler
             const auto Dir = std::filesystem::path(m_ProjectPaths.m_Project) / m_Descriptor.m_Bundle;
             // the kind (xlocomotion::controller::Kind): student.bin = a pose student, policy.bin = a clip tracker
             const bool bTracker = !std::filesystem::exists(Dir / "student.bin") && std::filesystem::exists(Dir / "policy.bin");
-            std::vector<std::pair<std::string, std::string>> Files;
             auto Take = [&](const auto& Names) { for (const char* pName : Names)
             {
                 std::string B;
@@ -100,18 +109,7 @@ namespace xlocomotion_compiler
             LogMessage(xresource_pipeline::msg_type::INFO, std::format("{}: {} driven joints, {} files, contract v{}", bTracker ? "clip tracker" : "pose student", nDriven, Files.size(), xlocomotion::controller::contract_version_v));
             displayProgressBar("Reading the bundle", 1);
 
-            // pack
-            m_Final.Kill();
-            m_Final.m_nFiles = std::uint32_t(Files.size()); m_Final.m_pFiles = new xlocomotion::file[m_Final.m_nFiles];
-            for (auto& [N, B] : Files) m_Final.m_nData += std::uint32_t(B.size());
-            m_Final.m_pData = new std::uint8_t[m_Final.m_nData];
-            std::uint32_t At = 0;
-            for (std::uint32_t i = 0; i < m_Final.m_nFiles; ++i)
-            {
-                auto& F = m_Final.m_pFiles[i]; F = {}; std::strncpy(F.m_Name, Files[i].first.c_str(), sizeof(F.m_Name) - 1);
-                F.m_iData = At; F.m_nData = std::uint32_t(Files[i].second.size()); std::memcpy(m_Final.m_pData + At, Files[i].second.data(), F.m_nData); At += F.m_nData;
-            }
-            m_Final.m_Contract = xlocomotion::controller::contract_version_v; m_Final.m_nDriven = nDriven; m_Final.m_RagdollInstance = m_Descriptor.m_Ragdoll.m_Instance.m_Value;
+            Pack(Files, nDriven);
 
             for (auto& T : m_Target)
             {
@@ -121,6 +119,53 @@ namespace xlocomotion_compiler
                     , m_OptimizationType == optimization_type::O0 ? xserializer::compression_level::FAST : m_OptimizationType == optimization_type::O1 ? xserializer::compression_level::MEDIUM : xserializer::compression_level::HIGH); Err)
                     return xerr::create_f<state, "Failed to save the compiled controller">(Err);
             }
+            return {};
+        }
+
+        void Pack(const std::vector<std::pair<std::string, std::string>>& Files, std::uint32_t nDriven)
+        {
+            m_Final.Kill();
+            m_Final.m_nFiles = std::uint32_t(Files.size()); m_Final.m_pFiles = new xlocomotion::file[std::max<std::size_t>(1, Files.size())];
+            for (auto& [N, B] : Files) m_Final.m_nData += std::uint32_t(B.size());
+            m_Final.m_pData = new std::uint8_t[std::max<std::uint32_t>(1, m_Final.m_nData)];
+            std::uint32_t At = 0;
+            for (std::uint32_t i = 0; i < m_Final.m_nFiles; ++i)
+            {
+                auto& F = m_Final.m_pFiles[i]; F = {}; std::strncpy(F.m_Name, Files[i].first.c_str(), sizeof(F.m_Name) - 1);
+                F.m_iData = At; F.m_nData = std::uint32_t(Files[i].second.size()); std::memcpy(m_Final.m_pData + At, Files[i].second.data(), F.m_nData); At += F.m_nData;
+            }
+            m_Final.m_Contract = xlocomotion::controller::contract_version_v; m_Final.m_nDriven = nDriven; m_Final.m_RagdollInstance = m_Descriptor.m_Ragdoll.m_Instance.m_Value;
+        }
+
+        // The table as text + a "play" line per state (xlocomotion::states): its clip BY NAME (the compiled package keeps names' hashes; the
+        // descriptor's clips are found by their stable id in the package's descriptor), and the clip event that opens a named exit
+        xerr StatesText(std::string& Out)
+        {
+            std::vector<std::pair<std::uint64_t, std::string>> Clips;
+            if (const std::uint64_t Key = m_Descriptor.m_Package.m_Instance.m_Value; Key)
+            {
+                xanim_package_desc::descriptor PD; xproperty::settings::context C{};
+                const auto Rel = std::format(L"Descriptors/AnimPackage/{:02X}/{:02X}/{:X}.desc/Descriptor.txt", Key & 0xff, (Key >> 8) & 0xff, Key);
+                if (PD.Serialize(true, std::format(L"{}/{}", m_ProjectPaths.m_Project, Rel), C))
+                    LogMessage(xresource_pipeline::msg_type::WARNING, "The animation package's descriptor could not be read: the states play no clip in game");
+                else
+                {
+                    m_Dependencies.m_Assets.push_back(Rel);     // (a clip renamed there: compiled again)
+                    for (auto& S : PD.m_ImportSources) for (auto& Clip : S.m_Clips) if (!Clip.m_bDelete) Clips.push_back({ xanim_package_desc::ClipId(S, Clip), Clip.m_Name });
+                }
+            }
+            const auto Table = m_Descriptor.ToTable();
+            Out = xanimation::state::ToText(Table, [&](int i) -> std::string
+            {
+                if (i < 0) return {};
+                const auto& S = m_Descriptor.m_States[std::size_t(i)];
+                std::string Clip; for (auto& [Id, N] : Clips) if (Id == S.m_Clip) Clip = N;
+                if (S.m_Clip && Clip.empty()) LogMessage(xresource_pipeline::msg_type::WARNING, std::format("State '{}': its clip is not in the package (deleted?): it plays nothing in game", S.m_Name));
+                const std::uint32_t ExitEvent = S.m_Exit == xanimation::state::exit_kind::named && !S.m_ExitRhythm && !S.m_ExitMarker.empty() ? xstrtool::CRC32(S.m_ExitMarker) : 0;
+                if (S.m_Exit == xanimation::state::exit_kind::named && S.m_ExitRhythm)
+                    LogMessage(xresource_pipeline::msg_type::WARNING, std::format("State '{}': its exit waits for a rhythm channel's touch-down; in game it opens at the end of its clip until the channels run in game", S.m_Name));
+                return xlocomotion::PlayLine({ S.m_Id, Clip, S.m_bLoop, S.m_BlendIn, ExitEvent, S.m_StartInStep == xlocomotion_desc::start_pose_match_v });
+            });
             return {};
         }
 

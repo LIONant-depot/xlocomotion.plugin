@@ -7,12 +7,52 @@
 // wrote them (student.bin, prior.bin, dec.bin, policy.json, stance.txt, gains.txt) and read by pose_student::LoadFrom; the body it was trained on
 // is named (the Ragdoll resource) with its driven-joint count, checked when compiled and again when bound at run time.
 #include "dependencies/xserializer/source/xserializer.h"
+#include "dependencies/xAnimation/source/state/xanimation_state_table.h"
 #include <cstdint>
 #include <cstring>
 #include <string>
 
 namespace xlocomotion
 {
+    // The state table the game runs (Locomotion editor: the same decisions in game as in its preview). The compiler writes it into the
+    // controller's files as text (xanimation::state::ToText) with one "play" line after each state: what it plays
+    //   play <state id> <loop 0|1> <blend in s> <exit event: its name's CRC32, 0 none> <pose match 0|1> <clip name>
+    inline constexpr const char* states_file_v = "states.txt";
+    struct state_play
+    {
+        std::uint32_t   m_State = 0;
+        std::string     m_Clip;                 // by name (empty: none)
+        bool            m_bLoop = true;
+        float           m_BlendIn = 0.2f;
+        std::uint32_t   m_ExitEvent = 0;        // the clip event (CRC32 of its name) that opens a named exit; 0: none (a rhythm exit: its clip's end)
+        bool            m_bPoseMatch = false;
+    };
+    inline std::string PlayLine(const state_play& P) { return std::format("play\t{}\t{}\t{}\t{}\t{}\t{}\n", P.m_State, int(P.m_bLoop), P.m_BlendIn, P.m_ExitEvent, int(P.m_bPoseMatch), P.m_Clip); }
+    struct states
+    {
+        xanimation::state::table    m_Table;
+        std::vector<state_play>     m_Play;     // one per state, in the table's order
+        // false: Why says what is wrong (the line)
+        bool FromText(std::string_view Text, std::string& Why)
+        {
+            std::vector<std::pair<int, std::string>> Extra;
+            if (!xanimation::state::FromText(Text, m_Table, Why, &Extra)) return false;
+            m_Play.assign(m_Table.m_States.size(), {});
+            for (std::size_t i = 0; i < m_Play.size(); ++i) m_Play[i].m_State = m_Table.m_States[i].m_Id;
+            for (auto& [i, L] : Extra)
+            {
+                const auto F = xanimation::state::TextFields(L);
+                if (F[0] != "play") continue;
+                state_play P; int Loop = 1, Pm = 0;
+                const auto Num = [](std::string_view s, auto& V) { return std::from_chars(s.data(), s.data() + s.size(), V).ec == std::errc{}; };
+                if (F.size() != 7 || !Num(F[1], P.m_State) || !Num(F[2], Loop) || !Num(F[3], P.m_BlendIn) || !Num(F[4], P.m_ExitEvent) || !Num(F[5], Pm)) { Why = "a play line: " + L; return false; }
+                P.m_bLoop = Loop != 0; P.m_bPoseMatch = Pm != 0; P.m_Clip = F[6];
+                if (const int s = m_Table.Find(P.m_State); s >= 0) m_Play[std::size_t(s)] = std::move(P);
+            }
+            return true;
+        }
+    };
+
     struct file
     {
         char            m_Name[32]  = {};
@@ -40,6 +80,7 @@ namespace xlocomotion
         // the kind, from its files: a pose student (student.bin, xanimation::pose_student) or a clip tracker (policy.bin, xanimation::clip_tracker)
         enum class kind { POSE_STUDENT, CLIP_TRACKER };
         kind Kind() const noexcept { std::string B; return Read("student.bin", B) ? kind::POSE_STUDENT : kind::CLIP_TRACKER; }
+        bool Learned() const noexcept { std::string B; return Read("student.bin", B) || Read("policy.bin", B); }     // (false: states only)
 
         file*           m_pFiles        {nullptr};
         std::uint8_t*   m_pData         {nullptr};
