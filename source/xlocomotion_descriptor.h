@@ -3,8 +3,8 @@
 #pragma once
 
 // What the user edits and saves for a Locomotion (the resource type keeps its id and file name, "LocomotionController"): the SUBJECT it
-// moves (anything with a rig or a body: a walker, a car, a door), its CONDITIONS (the inputs), its STATES (the decision table: when each
-// state may play, its exit, its pose source) and, optional, a trained physics controller (Ragdoll + Bundle: the compiler checks the bundle
+// moves (anything with a rig or a body: a walker, a car, a door), its INPUTS (each a visual-script function returning a value), its STATES
+// (the decision table, top row wins: each state's CONDITIONS test inputs to true / false; its exit, its pose source) and, optional, a trained physics controller (Ragdoll + Bundle: the compiler checks the bundle
 // against that body and packs it). The state table is xanimation::state's; ToTable() turns this into it. Ids are stable; names are for people.
 #include "dependencies/xresource_pipeline_v2/source/xresource_pipeline.h"
 #include "dependencies/xAnimation/source/state/xanimation_state_table.h"
@@ -20,12 +20,14 @@ namespace xlocomotion_desc
     using skeleton_ref      = xresource::def_guid<xresource::type_guid(xresource::guid_generator::Instance64FromString("xSkeleton"))>;
     using geom_skin_ref     = xresource::def_guid<xresource::type_guid(xresource::guid_generator::Instance64FromString("GeomSkin"))>;
     using anim_package_ref  = xresource::def_guid<xresource::type_guid(xresource::guid_generator::Instance64FromString("xAnimPackage"))>;
+    using visual_script_ref = xresource::def_guid<xresource::type_guid(xresource::guid_generator::Instance64FromString("VisualScript"))>;
 
     namespace st = xanimation::state;
-    static constexpr auto cond_type_v = std::array
-    { xproperty::settings::enum_item("Bool",    st::cond_type::boolean)
-    , xproperty::settings::enum_item("Number",  st::cond_type::number)
-    , xproperty::settings::enum_item("Trigger", st::cond_type::trigger)
+    static constexpr auto value_type_v = std::array
+    { xproperty::settings::enum_item("Bool",    st::value_type::boolean)
+    , xproperty::settings::enum_item("Int",     st::value_type::integer)
+    , xproperty::settings::enum_item("Float",   st::value_type::number)
+    , xproperty::settings::enum_item("Trigger", st::value_type::trigger)
     };
     static constexpr auto op_v = std::array
     { xproperty::settings::enum_item("Any",          st::op::any)
@@ -49,45 +51,48 @@ namespace xlocomotion_desc
     , xproperty::settings::enum_item("Latch",  st::while_closed::latch)
     };
 
-    struct condition
+    // An input: a value the subject's script returns each tick (a speed, an intent, a grounded flag, a door's angle)
+    struct input
     {
-        std::uint32_t   m_Id = 0;
-        std::string     m_Name;
-        st::cond_type   m_Type = st::cond_type::number;
-        float           m_Default = 0;
-        std::string     m_Unit;                 // shown next to the value (m/s, deg); empty for a bool
+        std::uint32_t       m_Id = 0;
+        std::string         m_Name;
+        st::value_type      m_Type = st::value_type::number;
+        float               m_Default = 0;      // its value before the script runs (and in the editor's preview)
+        std::string         m_Unit;             // shown next to the value (m/s, deg); empty for a bool
+        visual_script_ref   m_Function = {};    // the function that returns it
         XPROPERTY_DEF
-        ( "Condition", condition
-        , obj_member<"Id",      &condition::m_Id, member_flags<flags::SHOW_READONLY>>
-        , obj_member<"Name",    &condition::m_Name>
-        , obj_member<"Type",    &condition::m_Type, member_enum_span<cond_type_v>>
-        , obj_member<"Default", &condition::m_Default>
-        , obj_member<"Unit",    &condition::m_Unit>
+        ( "Input", input
+        , obj_member<"Id",       &input::m_Id, member_flags<flags::DONT_SHOW>>
+        , obj_member<"Name",     &input::m_Name>
+        , obj_member<"Type",     &input::m_Type, member_enum_span<value_type_v>>
+        , obj_member<"Default",  &input::m_Default>
+        , obj_member<"Unit",     &input::m_Unit>
+        , obj_member<"Function", &input::m_Function>
         )
     };
-    XPROPERTY_REG(condition)
+    XPROPERTY_REG(input)
 
-    struct cell
+    // A condition: one input tested to true / false (a cell of the table)
+    struct condition
     {
-        std::uint32_t   m_Condition = 0;        // the condition's id
+        std::uint32_t   m_Input = 0;            // the input's id
         st::op          m_Op = st::op::any;
         float           m_A = 0, m_B = 0;
         XPROPERTY_DEF
-        ( "Cell", cell
-        , obj_member<"Condition", &cell::m_Condition>
-        , obj_member<"Op",        &cell::m_Op, member_enum_span<op_v>>
-        , obj_member<"A",         &cell::m_A>
-        , obj_member<"B",         &cell::m_B, member_help<"Between: the upper end">>
+        ( "Condition", condition
+        , obj_member<"Input", &condition::m_Input>
+        , obj_member<"Op",    &condition::m_Op, member_enum_span<op_v>>
+        , obj_member<"A",     &condition::m_A>
+        , obj_member<"B",     &condition::m_B, member_help<"Between: the upper end">>
         )
     };
-    XPROPERTY_REG(cell)
+    XPROPERTY_REG(condition)
 
     struct state
     {
         std::uint32_t               m_Id = 0;
         std::string                 m_Name;
-        int                         m_Priority = 0;
-        std::vector<cell>           m_When;
+        std::vector<condition>      m_Conditions;           // all must hold
         st::exit_kind               m_Exit = st::exit_kind::immediate;
         std::string                 m_ExitMarker;           // named: the marker (a timeline event) that opens the exit
         float                       m_Length = 0;           // at its end: seconds
@@ -97,17 +102,16 @@ namespace xlocomotion_desc
         bool                        m_bLoop = true;
         XPROPERTY_DEF
         ( "State", state
-        , obj_member<"Id",          &state::m_Id, member_flags<flags::SHOW_READONLY>>
+        , obj_member<"Id",          &state::m_Id, member_flags<flags::DONT_SHOW>>
         , obj_member<"Name",        &state::m_Name>
-        , obj_member<"Priority",    &state::m_Priority, member_help<"Among the states whose cells all hold, the highest priority wins; equal ones by the table's order">>
-        , obj_member<"When",        &state::m_When>
-        , obj_member<"Exit",        &state::m_Exit, member_enum_span<exit_v>, member_help<"When the subject may leave this state for another that wins">>
-        , obj_member<"ExitMarker",  &state::m_ExitMarker, member_help<"On a named marker: the timeline event that opens the exit (e.g. Stop Complete)">>
-        , obj_member<"Length",      &state::m_Length, member_help<"At its end: seconds in the state">>
-        , obj_member<"WhileClosed", &state::m_WhileClosed, member_enum_span<while_closed_v>, member_help<"A state that wins while the exit is closed: Expire = asked again when it opens; Latch = kept and taken when it opens">>
-        , obj_member<"BreakLock",   &state::m_BreakLock, member_help<"States that may interrupt this one even while its exit is closed (a fall, a hit)">>
-        , obj_member<"Clip",        &state::m_Clip>
-        , obj_member<"Loop",        &state::m_bLoop>
+        , obj_member<"Conditions",  &state::m_Conditions, member_flags<flags::DONT_SHOW>>
+        , obj_member<"Exit",        &state::m_Exit, member_enum_span<exit_v>, member_flags<flags::DONT_SHOW>>
+        , obj_member<"ExitMarker",  &state::m_ExitMarker, member_flags<flags::DONT_SHOW>>
+        , obj_member<"Length",      &state::m_Length, member_flags<flags::DONT_SHOW>>
+        , obj_member<"RequestsWhileHeld", &state::m_WhileClosed, member_enum_span<while_closed_v>, member_help<"A state that wins while the exit is closed: Expire = asked again when it opens; Latch = kept and taken when it opens">>
+        , obj_member<"BreakLock",   &state::m_BreakLock, member_flags<flags::DONT_SHOW>>
+        , obj_member<"Clip",        &state::m_Clip, member_help<"The clip of the package the state plays (its name)">>
+        , obj_member<"Loop",        &state::m_bLoop, member_help<"The clip repeats while the state is active">>
         )
     };
     XPROPERTY_REG(state)
@@ -129,21 +133,23 @@ namespace xlocomotion_desc
             if (!m_Bundle.empty() && m_Ragdoll.empty()) Errors.push_back("A trained controller's Bundle is set but its Ragdoll is not: a controller is trained on one body");
             for (auto& S : m_States)
             {
-                for (auto& C : S.m_When) if (FindCondition(C.m_Condition) < 0) Errors.push_back("State " + S.m_Name + ": a cell names a condition that does not exist");
+                for (auto& C : S.m_Conditions) if (FindInput(C.m_Input) < 0) Errors.push_back("State " + S.m_Name + ": a condition tests an input that does not exist");
                 if (S.m_Exit == st::exit_kind::named && S.m_ExitMarker.empty()) Errors.push_back("State " + S.m_Name + ": exits on a named marker but names none");
             }
         }
 
-        int FindCondition(std::uint32_t Id) const noexcept { for (int i = 0; i < int(m_Conditions.size()); ++i) if (m_Conditions[i].m_Id == Id) return i; return -1; }
+        int FindInput(std::uint32_t Id) const noexcept { for (int i = 0; i < int(m_Inputs.size()); ++i) if (m_Inputs[i].m_Id == Id) return i; return -1; }
+        int FindState(std::uint32_t Id) const noexcept { for (int i = 0; i < int(m_States.size()); ++i) if (m_States[i].m_Id == Id) return i; return -1; }
 
         xanimation::state::table ToTable() const
         {
             st::table T;
-            for (auto& C : m_Conditions) T.m_Conditions.push_back({ C.m_Id, C.m_Name, C.m_Type, C.m_Default });
-            for (auto& S : m_States)
+            for (auto& I : m_Inputs) T.m_Inputs.push_back({ I.m_Id, I.m_Name, I.m_Type, I.m_Default });
+            for (int r = 0; r < int(m_States.size()); ++r)         // the row order is the priority: the top row wins
             {
-                st::state_def D{ S.m_Id, S.m_Name, S.m_Priority, {}, S.m_Exit, MarkerId(S.m_ExitMarker), S.m_Length, S.m_WhileClosed, S.m_BreakLock };
-                for (auto& C : S.m_When) if (const int i = FindCondition(C.m_Condition); i >= 0) D.m_When.push_back({ i, C.m_Op, C.m_A, C.m_B });
+                auto& S = m_States[r];
+                st::state_def D{ S.m_Id, S.m_Name, int(m_States.size()) - r, {}, S.m_Exit, MarkerId(S.m_ExitMarker), S.m_Length, S.m_WhileClosed, S.m_BreakLock };
+                for (auto& C : S.m_Conditions) if (const int i = FindInput(C.m_Input); i >= 0) D.m_When.push_back({ i, C.m_Op, C.m_A, C.m_B });
                 T.m_States.push_back(std::move(D));
             }
             T.m_Initial = m_Initial ? m_Initial : (m_States.empty() ? 0 : m_States.front().m_Id); T.m_Fallback = m_Fallback;
@@ -154,8 +160,8 @@ namespace xlocomotion_desc
         skeleton_ref                m_Skeleton  = {};
         geom_skin_ref               m_Preview   = {};
         anim_package_ref            m_Package   = {};
-        // the decision table
-        std::vector<condition>      m_Conditions;
+        // the decision table (people edit it in the editor's Conditions panel; the property view hides it)
+        std::vector<input>          m_Inputs;
         std::vector<state>          m_States;
         std::uint32_t               m_Initial   = 0;
         std::uint32_t               m_Fallback  = 0;
@@ -170,11 +176,11 @@ namespace xlocomotion_desc
         , obj_member<"Skeleton",   &descriptor::m_Skeleton, member_help<"The subject's skeleton (none for a subject moved only by physics or curves)">>
         , obj_member<"Preview",    &descriptor::m_Preview,  member_help<"The mesh shown in the editor's preview">>
         , obj_member<"Package",    &descriptor::m_Package,  member_help<"The animation package the states' clips come from">>
-        , obj_member<"Conditions", &descriptor::m_Conditions>
-        , obj_member<"States",     &descriptor::m_States>
-        , obj_member<"Initial",    &descriptor::m_Initial,  member_help<"The state the subject starts in (its id); 0 = the first state">>
-        , obj_member<"Fallback",   &descriptor::m_Fallback, member_help<"The state taken when no state's cells hold (its id); 0 = the active state holds">>
-        , obj_member<"NextId",     &descriptor::m_NextId,   member_flags<flags::SHOW_READONLY>>
+        , obj_member<"Inputs",     &descriptor::m_Inputs,   member_flags<flags::DONT_SHOW>>
+        , obj_member<"States",     &descriptor::m_States,   member_flags<flags::DONT_SHOW>>
+        , obj_member<"Initial",    &descriptor::m_Initial,  member_flags<flags::DONT_SHOW>>
+        , obj_member<"Fallback",   &descriptor::m_Fallback, member_flags<flags::DONT_SHOW>>
+        , obj_member<"NextId",     &descriptor::m_NextId,   member_flags<flags::DONT_SHOW>>
         , obj_member<"Ragdoll",    &descriptor::m_Ragdoll,  member_help<"A trained physics controller: the Ragdoll (body) it was trained on">>
         , obj_member<"Bundle",     &descriptor::m_Bundle,   member_help<"A trained physics controller: project-relative folder of the trainer's export (student.bin, prior.bin, dec.bin, policy.json, stance.txt, gains.txt)">>
         , obj_member<"Recipe",     &descriptor::m_Recipe,   member_help<"How it was trained (checkpoint, skill base, settings): for people, the compile ignores it">>
