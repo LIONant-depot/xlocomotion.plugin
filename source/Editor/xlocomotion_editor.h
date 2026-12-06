@@ -22,6 +22,9 @@
 #include "dependencies/xstrtool/source/xstrtool.h"
 #include "plugins/xanim_package.plugin/source/xanim_package_descriptor.h"    // the package's clips (names and stable ids) for the clip picker
 #include "dependencies/xAnimation/source/blend/xanimation_inertialize.h"
+#include "dependencies/xAnimation/source/motion/xanimation_rhythm.h"
+#include "source/Tools/Editor/xeditor_bone_field.h"
+#include <map>
 #include "../xlocomotion_descriptor.h"
 #include "../xlocomotion_xgpu_rsc_loader.h"
 #include "../xlocomotion_xgpu_rsc_loader.cpp"        // the resource loader: compiled once, in the host's translation unit (as xragdoll's)
@@ -84,7 +87,7 @@ namespace xlocomotion_editor
     // The preview run, driven from the console (tests, the AI): queries, never undoable, never dirty the resource
     struct run_cmd : xundo::query_command_base
     {
-        enum class kind { input, step, trace, restart, select, stop };
+        enum class kind { input, step, trace, restart, select, stop, rhythm };
         session& m_S; kind m_Kind; const char* m_pHelp;
         xcmdline::parser::handle m_hA, m_hB, m_hC, m_hD;
         run_cmd(xundo::system& System, session& S, kind K, const char* pName, const char* pHelp) noexcept
@@ -107,6 +110,7 @@ namespace xlocomotion_editor
         run_cmd m_CmdStep   { m_Undo, *this, run_cmd::kind::step,    "LocoStep",    "Pauses the run (starting it if stopped) and steps it. Usage: LocoStep [-Ticks n]; returns the active state" };
         run_cmd m_CmdTrace  { m_Undo, *this, run_cmd::kind::trace,   "LocoTrace",   "The last tick's decision (JSON: every row's status, reason, exit, latch). Usage: LocoTrace" };
         run_cmd m_CmdSelect { m_Undo, *this, run_cmd::kind::select,  "LocoSelect",  "Selects a state, one of its condition cells or its exit cell, or an input. Usage: LocoSelect -State Stop [-Input Speed | -Exit 1] / LocoSelect -Input Speed" };
+        run_cmd m_CmdRhythm { m_Undo, *this, run_cmd::kind::rhythm,  "LocoRhythm",  "The subject's rhythm channels baked over each state's clip: touch-down times (s) and the clip's length. Usage: LocoRhythm" };
         run_cmd m_CmdStop   { m_Undo, *this, run_cmd::kind::stop,    "LocoStop",    "Stops the run and turns every Input Watch override off. Usage: LocoStop" };
         run_cmd m_CmdRestart{ m_Undo, *this, run_cmd::kind::restart, "LocoRestart", "Restarts the run from the first state, paused. Usage: LocoRestart" };
 
@@ -125,6 +129,10 @@ namespace xlocomotion_editor
         std::uint32_t                               m_ShownState = 0;
         std::uint64_t                               m_Ticks = 0, m_ShownTicks = 0;
         int                                         m_nShown = 0;
+        double                                      m_ClipOffset = 0;
+        bool                                        m_bInStep = false;  // the active state started in step with a rhythm channel   // the active state's clip time at its entry (start in step); clip time = time in state + this
+        std::map<std::uint64_t, xanimation::rhythm::track> m_Tracks;     // (clip << 32 | bone name hash) -> the channel baked over the clip
+        std::function<void(xproperty::inspector&, const xproperty::type::object&, void*, std::string_view, const xproperty::any&, bool&)> m_OnDescCustom;
         std::string                                 m_PreviewNote;
 
         // the run (one evaluator: xanimation::state, the same the game runs)
@@ -171,9 +179,17 @@ namespace xlocomotion_editor
             m_OnLocalCustom = [this](xproperty::inspector&, const xproperty::type::object&, void*, std::string_view Path, const xproperty::any&, bool& bHandled)
             {
                 if (Path.ends_with("InterruptedBy")) { bHandled = true; InterruptedByField(); }
+                else if (Path.ends_with("StartInStep")) { bHandled = true; StartInStepField(); }
                 else if (Path.ends_with("/Clip") || Path == "Clip") { bHandled = true; ClipField(); }
             };
             m_LocalInspector.m_Inspector.m_OnCustomRenderReplaceValue.Register(m_OnLocalCustom);
+            m_OnDescCustom = [this](xproperty::inspector& I, const xproperty::type::object& O, void* p, std::string_view Path, const xproperty::any& V, bool& bHandled)
+            {
+                if (Path.find("Rhythms[") == std::string_view::npos || !Path.ends_with("/Bone")) return;
+                auto* pD = Desc(); if (!pD || pD->m_Skeleton.empty()) return;
+                xeditor::bone_field::DrawFrom(xeditor::bone_field::Names(pD->m_Skeleton.m_Instance.m_Value), I, O, p, Path, V, bHandled);
+            };
+            m_DescriptorInspector.m_Inspector.m_OnCustomRenderReplaceValue.Register(m_OnDescCustom);
             if (pDevice) (void)m_Preview.Init(*pDevice);
             AddPanel("Conditions",  dock::left,        [this] { RenderConditions(); });
             AddPanel("Input Watch", dock::left_bottom, [this] { RenderInputWatch(); });
@@ -222,7 +238,7 @@ namespace xlocomotion_editor
             auto* pD = Desc();
             m_Table = pD ? pD->ToTable() : st::table{};
             m_RT.Begin(m_Table); m_Snap.Init(m_Table); SyncInputs();
-            m_Trace.clear(); m_Snaps.clear(); m_Fired.clear(); m_iInspect = -1; m_Acc = 0; ++m_TableRev; m_Play = play::stopped;
+            m_Trace.clear(); m_Snaps.clear(); m_Fired.clear(); m_iInspect = -1; m_Acc = 0; ++m_TableRev; m_Play = play::stopped; m_ClipOffset = 0; m_bInStep = false;
         }
         void Start(play P) noexcept { Stop(); m_Play = P; }
 
@@ -306,16 +322,61 @@ namespace xlocomotion_editor
             for (int i = 0; i < int(P.m_nBones); ++i) Out.set(i, xmath::transform3::fromBlend(A[i], B[i], t));
         }
 
+        // A rhythm channel baked over a clip: the effector's positions (forward kinematics per frame) -> its contacts -> phase and touch-downs
+        const xanimation::rhythm::track* Track(int c, const ld::rhythm_channel& R) noexcept
+        {
+            auto* pP = Package(); auto* pSk = m_SkeletonRef.empty() ? nullptr : xresource::g_Mgr.getResource(m_SkeletonRef);
+            if (!pP || !pSk || c < 0 || R.m_Bone.empty() || pP->m_nBones != pSk->getBones().size()) return nullptr;
+            const std::uint32_t H = xstrtool::CRC32(R.m_Bone); const std::uint64_t Key = (std::uint64_t(c) << 32) | H;
+            if (auto it = m_Tracks.find(Key); it != m_Tracks.end()) return &it->second;
+            const int b = pSk->findBoneIndex(H); if (b < 0) return nullptr;
+            const auto& Clip = pP->getClips()[c]; auto Bones = pSk->getBones(); const auto RM = pP->getClipRootMotion(c);
+            std::vector<xmath::fvec3> P(std::max(0, int(Clip.m_nFrames))); std::vector<xmath::fmat4> Wd(Bones.size());
+            for (int f = 0; f < int(Clip.m_nFrames); ++f)
+            {
+                const auto F = pP->getClipFrame(c, f);
+                for (int i = 0; i <= b; ++i) { const auto L = F[i].toMatrix(); Wd[i] = Bones[i].m_iParent < 0 ? L : Wd[Bones[i].m_iParent] * L; }   // (parents come first)
+                P[f] = Wd[b].TransformPosition(xmath::fvec3(0, 0, 0));
+                if (f < int(RM.size())) P[f] = P[f] + RM[f];      // an in-place clip's planted foot slides back at the walk's speed: put the travel back (ponytail: the root's turn is not, curved clips detect less)
+            }
+            return &(m_Tracks[Key] = xanimation::rhythm::track::FromContacts(xanimation::FindContacts(P, Clip.m_FPS), Clip.m_FPS, int(Clip.m_nFrames), Clip.m_bLoop));
+        }
+        const ld::rhythm_channel* Rhythm(std::uint32_t Id) noexcept { auto* pD = Desc(); if (pD && Id) for (auto& R : pD->m_Rhythms) if (R.m_Id == Id) return &R; return nullptr; }
+
+        // StartInStep: "(clip start)" or one of the subject's rhythm channels
+        void StartInStepField() noexcept
+        {
+            auto* pD = Desc(); if (!pD || m_Sel.m_Row < 0 || m_Sel.m_Row >= int(pD->m_States.size())) return;
+            const int Row = m_Sel.m_Row; const auto Cur = pD->m_States[Row].m_StartInStep; const auto* pR = Rhythm(Cur);
+            ImGui::SetNextItemWidth(-1);
+            if (!ImGui::BeginCombo("##instep", !Cur ? "at the clip's start" : pR ? ("in step with " + pR->m_Name).c_str() : "(a channel the subject no longer has)")) return;
+            const auto Set = [&](std::uint32_t Id) { Edit("Start in step", [&](ld::descriptor& D) { D.m_States[Row].m_StartInStep = Id; }); };
+            if (ImGui::Selectable("at the clip's start", !Cur)) Set(0);
+            for (auto& R : pD->m_Rhythms) if (ImGui::Selectable(("in step with " + R.m_Name).c_str(), R.m_Id == Cur)) { Set(R.m_Id); break; }
+            if (pD->m_Rhythms.empty()) ImGui::TextDisabled("No rhythm channels: add them in the Descriptor panel (Rhythms)");
+            ImGui::EndCombo();
+        }
+
         void Step() noexcept
         {
             auto* pD = Desc(); if (!pD) return;
             SyncInputs();
             m_Snap.m_Values.resize(m_Table.m_Inputs.size()); m_Snap.m_Prev.resize(m_Table.m_Inputs.size());
             for (int i = 0; i < int(m_Snap.m_Values.size()); ++i) m_Snap.m_Values[i] = InputValue(i);
-            const std::uint32_t Before = m_RT.m_Active; const double T0 = m_RT.m_TimeInState;
+            const std::uint32_t Before = m_RT.m_Active; const double T0 = m_RT.m_TimeInState + m_ClipOffset;
             m_Snaps.push_back(m_Snap);
             m_Trace.push_back(m_RT.Decide(m_Table, m_Snap, m_Trace.size() + 1));
             m_RT.Advance(m_Table, tick_dt_v); ++m_Ticks;
+            // entered a state: its clip starts at its start, or in step with a rhythm channel (the phase the previous clip had on it)
+            if (m_RT.m_Active != Before)
+            {
+                m_ClipOffset = 0; m_bInStep = false;
+                const int si = pD->FindState(m_RT.m_Active);
+                if (const auto* pR = si >= 0 ? Rhythm(pD->m_States[si].m_StartInStep) : nullptr)
+                    if (const auto *pOld = Track(ClipOf(Before), *pR), *pNew = Track(ClipOf(m_RT.m_Active), *pR); pOld && pNew)
+                        if (const float Ph = pOld->Phase(float(T0 + tick_dt_v)); Ph >= 0)
+                            if (const float t = pNew->TimeInStep(Ph, pOld->Period(float(T0 + tick_dt_v))); t >= 0) { m_ClipOffset = t; m_bInStep = true; }
+            }
             // the clip's events crossed this tick (state instance time on the clip's own clock); a named exit opens on its marker
             std::string Fired;
             if (m_RT.m_Active == Before)
@@ -342,6 +403,7 @@ namespace xlocomotion_editor
         void Render() noexcept override
         {
             if (m_Document.isLoaded() && m_Document.m_bDirty) ApplyEdits();
+            if (auto* p = Desc()) for (auto& R : p->m_Rhythms) if (!R.m_Id) { R.m_Id = p->m_NextId++; m_Document.m_bDirty = true; }   // a channel added in the panel gets its id
             const float Dt = std::min(ImGui::GetIO().DeltaTime, 0.1f) * m_Speed;
             if (m_Play == play::playing && m_iInspect < 0)
             {
@@ -805,7 +867,7 @@ namespace xlocomotion_editor
             m_Preview.ReleaseMaterials();
             xresource::g_Mgr.ReleaseRef(m_GeomRef); xresource::g_Mgr.ReleaseRef(m_SkeletonRef); xresource::g_Mgr.ReleaseRef(m_PackageRef);
             m_GeomRef.clear(); m_SkeletonRef.clear(); m_PackageRef.clear();
-            std::copy(Want, Want + 3, m_Loaded); m_PreviewNote.clear();
+            std::copy(Want, Want + 3, m_Loaded); m_PreviewNote.clear(); m_Tracks.clear();
             if (!Want[0]) { m_PreviewNote = "No Preview mesh: set the subject's Preview in the Descriptor panel."; return; }
             m_GeomRef.m_Instance = pD->m_Preview.m_Instance;
             auto* pGeom = xresource::g_Mgr.getResource(m_GeomRef);
@@ -860,7 +922,7 @@ namespace xlocomotion_editor
                 if (m_Play == play::stopped) { if (pD && m_Sel.m_Row < int(pD->m_States.size())) Shows = pD->m_States[m_Sel.m_Row].m_Id; T = 0; }      // stopped: still, its first frame
                 else
                 {
-                    const auto* pT = Shown(); Shows = m_iInspect >= 0 && pT ? pT->m_After : m_RT.m_Active; T = m_RT.m_TimeInState;
+                    const auto* pT = Shown(); Shows = m_iInspect >= 0 && pT ? pT->m_After : m_RT.m_Active; T = m_RT.m_TimeInState + m_ClipOffset;
                     if (m_iInspect >= 0 && pT) { T = 0; for (int k = m_iInspect; k >= 0 && m_Trace[k].m_After == Shows; --k) { T += tick_dt_v; if (m_Trace[k].m_Before != Shows) break; } }
                 }
                 auto* pP = Package(); const int c = ClipOf(Shows);
@@ -952,9 +1014,26 @@ namespace xlocomotion_editor
             if (m_S.m_Play == session::play::stopped) m_S.Start(session::play::paused);
             m_S.m_Play = session::play::paused; m_S.m_iInspect = -1;
             for (int k = 0; k < n; ++k) m_S.Step();
-            return std::format("tick {}: {} ({:.2f} s, exit {}{})", m_S.m_Trace.size(), m_S.StateName(m_S.m_RT.m_Active), m_S.m_RT.m_TimeInState, m_S.m_RT.m_bExitOpen ? "open" : "closed", m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : std::string{});
+            return std::format("tick {}: {} ({:.2f} s, exit {}{}{})", m_S.m_Trace.size(), m_S.StateName(m_S.m_RT.m_Active), m_S.m_RT.m_TimeInState, m_S.m_RT.m_bExitOpen ? "open" : "closed", m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : std::string{}, m_S.m_bInStep ? std::format(", clip from {:.2f} s (in step)", m_S.m_ClipOffset) : std::string{});
         }
         case kind::trace:   return m_S.m_Trace.empty() ? "{}" : st::DecisionTraceJson(m_S.m_Table, m_S.m_Trace.back());
+        case kind::rhythm:
+        {
+            auto* pD = m_S.Desc(); if (!pD) return "no descriptor";
+            std::string Out;
+            for (auto& S : pD->m_States)
+            {
+                const int c = m_S.ClipOf(S.m_Id); Out += std::format("{} (clip {}):", S.m_Name, c);
+                for (auto& R : pD->m_Rhythms)
+                {
+                    const auto* pT = m_S.Track(c, R); Out += " " + R.m_Name + (pT ? std::format(" len {:.2f}{} down", pT->m_Length, pT->m_bLoop ? " loop" : "") : std::string(" (none)"));
+                    if (pT) for (float d : pT->m_Down) Out += std::format(" {:.2f}", d);
+                    Out += ";";
+                }
+                Out += " | ";
+            }
+            return Out;
+        }
         case kind::stop:    m_S.Stop(); std::fill(m_S.m_Override.begin(), m_S.m_Override.end(), char(0)); return "stopped";
         case kind::restart: m_S.Start(session::play::paused); return "restarted: " + m_S.StateName(m_S.m_RT.m_Active);
         case kind::select:

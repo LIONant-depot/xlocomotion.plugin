@@ -94,6 +94,22 @@ namespace xlocomotion_desc
     };
     XPROPERTY_REG(condition)
 
+    // A rhythm channel of the subject (R238): an effector whose touch-downs pace it (a foot, a paw); baked over every clip from its
+    // contacts (xanimation::rhythm), so transitions can start in step. More kinds (a wheel's turn, a script's phase) come later.
+    struct rhythm_channel
+    {
+        std::uint32_t   m_Id = 0;
+        std::string     m_Name;
+        std::string     m_Bone;                 // the effector (its touch-downs: low and still)
+        XPROPERTY_DEF
+        ( "Rhythm", rhythm_channel
+        , obj_member<"Id",   &rhythm_channel::m_Id, member_flags<flags::DONT_SHOW>>
+        , obj_member<"Name", &rhythm_channel::m_Name>
+        , obj_member<"Bone", &rhythm_channel::m_Bone, member_help<"The effector whose touch-downs pace this channel (a foot, a paw, a hoof)">>
+        )
+    };
+    XPROPERTY_REG(rhythm_channel)
+
     struct state
     {
         std::uint32_t               m_Id = 0;
@@ -107,6 +123,7 @@ namespace xlocomotion_desc
         std::uint64_t               m_Clip = 0;             // the pose source: a clip of the package, by its stable id (xanim_package_desc::ClipId); blend trees, matching sets later
         bool                        m_bLoop = true;
         float                       m_BlendIn = 0.2f;       // seconds the switch into this state takes to settle (inertialization, R238)
+        std::uint32_t               m_StartInStep = 0;      // a rhythm channel's id: the clip starts at the phase the previous clip had on it; 0 = at its start
         XPROPERTY_DEF
         ( "State", state
         , obj_member<"Id",          &state::m_Id, member_flags<flags::DONT_SHOW>>
@@ -122,6 +139,7 @@ namespace xlocomotion_desc
                     , member_dynamic_flags<+[](const state& O) { xproperty::flags::type F{}; F.m_bDontShow = O.m_Exit == st::exit_kind::immediate; return F; }> >
         , obj_member<"Clip",        &state::m_Clip, member_help<"The clip of the package the state plays: pick it from the package's clips">>
         , obj_member<"Loop",        &state::m_bLoop, member_help<"The clip repeats while the state is active">>
+        , obj_member<"StartInStep", &state::m_StartInStep, member_help<"Where the clip starts when the state is entered: at its start, or in step with a rhythm channel (the same phase of that foot the previous clip had, so the stride carries on)">>
         , obj_member<"BlendIn",     &state::m_BlendIn, member_help<"Seconds the switch INTO this state takes to settle: the previous motion carries on and fades into this state's (inertialization). 0 = a cut">>
         )
     };
@@ -173,6 +191,7 @@ namespace xlocomotion_desc
         anim_package_ref            m_Package   = {};
         // the decision table (people edit it in the editor's Conditions panel; the property view hides it)
         std::vector<input>          m_Inputs;
+        std::vector<rhythm_channel> m_Rhythms;              // the subject's rhythm channels (R238)
         std::vector<std::uint32_t>  m_Columns;              // the inputs the table shows as condition columns, in order (a subset the user picks, R234)
         std::vector<state>          m_States;
         std::uint32_t               m_Initial   = 0;
@@ -190,6 +209,7 @@ namespace xlocomotion_desc
         , obj_member<"Package",    &descriptor::m_Package,  member_help<"The animation package the states' clips come from">>
         , obj_member<"Inputs",     &descriptor::m_Inputs,   member_flags<flags::DONT_SHOW>>
         , obj_member<"Columns",    &descriptor::m_Columns,  member_flags<flags::DONT_SHOW>>
+        , obj_member<"Rhythms",    &descriptor::m_Rhythms,  member_help<"The subject's rhythm channels: each effector whose touch-downs pace it (a foot, a paw). A state can start in step with one">>
         , obj_member<"States",     &descriptor::m_States,   member_flags<flags::DONT_SHOW>>
         , obj_member<"Initial",    &descriptor::m_Initial,  member_flags<flags::DONT_SHOW>>
         , obj_member<"Fallback",   &descriptor::m_Fallback, member_flags<flags::DONT_SHOW>>
