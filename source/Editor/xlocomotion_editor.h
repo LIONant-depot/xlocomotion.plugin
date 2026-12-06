@@ -294,7 +294,7 @@ namespace xlocomotion_editor
         xanim_package::anim_package* Package() noexcept { return m_PackageRef.empty() ? nullptr : xresource::g_Mgr.getResource(m_PackageRef); }
 
         // The package's clips (stable id, name), read from its descriptor: what the clip picker lists, how an id becomes a clip
-        struct clip_event { std::string m_Name; std::int64_t m_Tick = 0, m_End = -1; };
+        struct clip_event { std::string m_Name; std::int64_t m_Tick = 0, m_End = -1; std::string m_Kind, m_Bone; };
         struct clip_entry { std::uint64_t m_Id; std::string m_Name; std::vector<std::string> m_Events; std::vector<clip_event> m_Ev; };
         std::vector<clip_entry>                     m_ClipList;
         std::uint64_t                               m_ClipListOf = ~0ull;
@@ -314,7 +314,11 @@ namespace xlocomotion_editor
             {
                 clip_entry E{ xanim_package_desc::ClipId(S, Clip), Clip.m_Name };
                 for (auto& Ev : Clip.m_Events) if (!Ev.m_Name.empty() && std::find(E.m_Events.begin(), E.m_Events.end(), Ev.m_Name) == E.m_Events.end()) E.m_Events.push_back(Ev.m_Name);
-                for (auto& Ev : Clip.m_Events) E.m_Ev.push_back({ Ev.m_Name, Ev.m_Tick, Ev.m_EndTick });
+                for (auto& Ev : Clip.m_Events)
+                {
+                    const char* pKind = "Marker"; for (const auto& K : xanim_package_desc::event_kind_v) if (K.m_Value == static_cast<std::uint32_t>(Ev.m_Kind)) pKind = K.m_pName;
+                    E.m_Ev.push_back({ Ev.m_Name, Ev.m_Tick, Ev.m_EndTick, pKind, Ev.m_Bone });
+                }
                 m_ClipList.push_back(std::move(E));
             }
             return m_ClipList;
@@ -1076,9 +1080,10 @@ namespace xlocomotion_editor
             const auto& S = pD->m_States[m_Sel.m_Row];
             if (ClipLength(S.m_Id) <= 0) { ImGui::TextDisabled("%s has no clip: pick one in Local Props.", S.m_Name.c_str()); return; }
             if (m_ATLRow != m_Sel.m_Row) { m_ATLRow = m_Sel.m_Row; m_ATL.m_bFramed = false; m_ATL.m_Selection.clear(); m_ATr.m_Time = 0; }
+            m_ATL.m_View.m_TPS = tl::animation_ticks_per_second_v;      // as the animation editor: its time base, the frame grid at the clip's rate
+            if (!m_ATL.m_bFramed) if (auto* pP = Package(); pP) if (const int c = ClipOf(S.m_Id); c >= 0) { m_ATL.m_View.m_RateNum = std::max(1, int(pP->getClips()[c].m_FPS)); m_ATL.m_View.m_RateDen = 1; }
             ImGui::TextDisabled("%s over its clip (seconds of the clip). Drag the exit or a blend's end; the events are the package's (its editor edits them).", S.m_Name.c_str());
             const float H = std::max(80.0f, ImGui::GetContentRegionAvail().y);
-            m_ATL.m_HeaderWidth = 150;
             if (const auto& Reply = tl::Draw(m_ATL, m_ATr, m_ADoc, m_ATypes, ImVec2(0, H)); !Reply.empty()) xeditor::LogConsole(Reply, xeditor::log_source::User);
         }
 
@@ -1200,12 +1205,14 @@ namespace xlocomotion_editor
         auto* pD = m_S.Desc(); if (!pD || m_S.m_Sel.m_Row < 0 || m_S.m_Sel.m_Row >= int(pD->m_States.size())) return;
         const auto& S = pD->m_States[m_S.m_Sel.m_Row];
         const auto Add = [&](std::uint64_t Id, std::string Name, ImU32 C) { tl::row_desc R; R.m_Id = Id; R.m_Type = 1; R.m_Name = std::move(Name); R.m_bToggles = false; R.m_Color = C; Out.push_back(R); };
-        Add(arow_clip, "Clip " + m_S.ClipName(S.m_Clip), IM_COL32(86, 132, 210, 255));
-        Add(arow_events, "Events", IM_COL32(150, 150, 160, 255));
-        for (int k = 0; k < int(pD->m_Rhythms.size()); ++k) Add(arow_rhythm + k, pD->m_Rhythms[k].m_Name + " (generated)", IM_COL32(120, 170, 120, 255));
-        if (S.m_Exit != st::exit_kind::immediate) Add(arow_exit, "Exit", IM_COL32(230, 170, 60, 255));
+        // (the animation editor's order: what is authored on top, then the clip's Events, the base clip at the bottom)
         Add(arow_blend, std::format("Blend In ({})", S.m_BlendHow == ld::blend_how::crossfade ? "crossfade" : "inertialize"), IM_COL32(160, 110, 210, 255));
         for (int k = 0; k < int(S.m_BlendFrom.size()); ++k) Add(arow_from + k, "  from " + (S.m_BlendFrom[k].m_From ? m_S.StateName(S.m_BlendFrom[k].m_From) : std::string("?")), IM_COL32(160, 110, 210, 255));
+        if (S.m_Exit != st::exit_kind::immediate) Add(arow_exit, "Exit", IM_COL32(230, 170, 60, 255));
+        const auto* pC = m_S.ClipEntry(S.m_Clip);
+        Add(arow_events, std::format("Events ({})", pC ? pC->m_Ev.size() : 0), IM_COL32(220, 200, 90, 255));
+        for (int k = 0; k < int(pD->m_Rhythms.size()); ++k) Add(arow_rhythm + k, pD->m_Rhythms[k].m_Name + " (generated)", IM_COL32(120, 170, 120, 255));
+        Add(arow_clip, "Clip: " + m_S.ClipName(S.m_Clip), IM_COL32(150, 150, 160, 255));
     }
     inline void author_doc::PlaybackRange(tl::tick& A, tl::tick& B)
     {
@@ -1273,13 +1280,14 @@ namespace xlocomotion_editor
         const bool bNamed = S.m_Exit == st::exit_kind::named;
         const auto* pC = m_S.ClipEntry(S.m_Clip);
         const int c = m_S.ClipOf(S.m_Id);
-        if (R.m_Id == arow_clip) Seg(1, 0, T(m_S.ClipLength(S.m_Id)), m_S.ClipName(S.m_Clip) + (S.m_bLoop ? " (loops)" : ""), tl::caps::none);
+        if (R.m_Id == arow_clip) Seg(1, 0, T(m_S.ClipLength(S.m_Id)), m_S.ClipName(S.m_Clip) + (S.m_bLoop ? " (loops)" : ""), tl::caps::none);     // (the animation editor's base row)
         else if (R.m_Id == arow_events)
         {
             if (pC) for (int k = 0; k < int(pC->m_Ev.size()); ++k)
             {
                 const auto& E = pC->m_Ev[k]; const bool bExit = bNamed && !S.m_ExitRhythm && E.m_Name == S.m_ExitMarker;
-                if (E.m_End >= 0) Seg(k + 1, E.m_Tick, E.m_End, E.m_Name, tl::caps::none); else Key(k + 1, E.m_Tick, E.m_Name, tl::caps::none, bExit ? exit_col_v : 0);
+                const auto Label = std::format("{} ({}{})", E.m_Name, E.m_Kind, E.m_Bone.empty() ? "" : ", " + E.m_Bone);
+                if (E.m_End >= E.m_Tick) Seg(k + 1, E.m_Tick, std::max(E.m_End, E.m_Tick + 1), Label, tl::caps::none); else Key(k + 1, E.m_Tick, Label, tl::caps::none, bExit ? exit_col_v : 0);
             }
         }
         else if (R.m_Id >= arow_rhythm && R.m_Id < arow_rhythm + pD->m_Rhythms.size())
