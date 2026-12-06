@@ -40,6 +40,20 @@ namespace xlocomotion_compiler
             }
             displayProgressBar("Loading Descriptor", 1);
 
+            // no trained controller (a Locomotion of states only: a door, a car, a walker on clips): an empty controller
+            if (m_Descriptor.m_Bundle.empty())
+            {
+                m_Final.Kill(); m_Final.m_pFiles = new xlocomotion::file[1]; m_Final.m_pData = new std::uint8_t[1];      // (counts stay 0)
+                m_Final.m_Contract = xlocomotion::controller::contract_version_v;
+                for (auto& T : m_Target)
+                {
+                    if (!T.m_bValid) continue;
+                    xserializer::stream Serializer;
+                    if (auto Err = Serializer.Save(T.m_DataPath, m_Final, xserializer::compression_level::FAST); Err) return xerr::create_f<state, "Failed to save the compiled controller">(Err);
+                }
+                return {};
+            }
+
             // the body it was trained on: the compiled Ragdoll's driven (spherical) joints
             m_Dependencies.m_Resources.push_back({ m_Descriptor.m_Ragdoll.m_Instance, xrsc::ragdoll_type_guid_v });
             std::uint32_t nDriven = 0;
