@@ -87,7 +87,7 @@ namespace xlocomotion_editor
     // The preview run, driven from the console (tests, the AI): queries, never undoable, never dirty the resource
     struct run_cmd : xundo::query_command_base
     {
-        enum class kind { input, step, trace, restart, select, stop, rhythm };
+        enum class kind { input, step, trace, restart, select, stop, rhythm, exit };
         session& m_S; kind m_Kind; const char* m_pHelp;
         xcmdline::parser::handle m_hA, m_hB, m_hC, m_hD;
         run_cmd(xundo::system& System, session& S, kind K, const char* pName, const char* pHelp) noexcept
@@ -96,6 +96,7 @@ namespace xlocomotion_editor
         void RegisterArguments() noexcept override
         {
             if (m_Kind == kind::input) { m_hA = m_Parser.addOption("Name", "The input's name", true, 1); m_hB = m_Parser.addOption("Value", "Its value (a bool: 0 / 1); 'off' ends the override", true, 1); }
+            if (m_Kind == kind::exit) { m_hA = m_Parser.addOption("State", "The state's name", true, 1); m_hB = m_Parser.addOption("Rhythm", "A rhythm channel: the exit opens at its next touch-down", false, 1); m_hC = m_Parser.addOption("Event", "An event of the state's clip", false, 1); m_hD = m_Parser.addOption("End", "Seconds: the exit opens at its end", false, 1); }
             if (m_Kind == kind::step)  m_hA = m_Parser.addOption("Ticks", "Simulation ticks to run (default 1)", false, 1);
             if (m_Kind == kind::select) { m_hA = m_Parser.addOption("State", "The state's name", false, 1); m_hB = m_Parser.addOption("Input", "Its condition on this input (or, without -State, the input itself)", false, 1); m_hC = m_Parser.addOption("Exit", "1: its exit cell", false, 1); }
         }
@@ -111,6 +112,7 @@ namespace xlocomotion_editor
         run_cmd m_CmdTrace  { m_Undo, *this, run_cmd::kind::trace,   "LocoTrace",   "The last tick's decision (JSON: every row's status, reason, exit, latch). Usage: LocoTrace" };
         run_cmd m_CmdSelect { m_Undo, *this, run_cmd::kind::select,  "LocoSelect",  "Selects a state, one of its condition cells or its exit cell, or an input. Usage: LocoSelect -State Stop [-Input Speed | -Exit 1] / LocoSelect -Input Speed" };
         run_cmd m_CmdRhythm { m_Undo, *this, run_cmd::kind::rhythm,  "LocoRhythm",  "The subject's rhythm channels baked over each state's clip: touch-down times (s) and the clip's length. Usage: LocoRhythm" };
+        run_cmd m_CmdExit   { m_Undo, *this, run_cmd::kind::exit,    "LocoExit",    "Sets a state's exit (an undoable edit, the exit cell's picker). Usage: LocoExit -State Stop (-Rhythm \"Left foot\" | -Event Name | -End 1.2 | none: any time)" };
         run_cmd m_CmdStop   { m_Undo, *this, run_cmd::kind::stop,    "LocoStop",    "Stops the run and turns every Input Watch override off. Usage: LocoStop" };
         run_cmd m_CmdRestart{ m_Undo, *this, run_cmd::kind::restart, "LocoRestart", "Restarts the run from the first state, paused. Usage: LocoRestart" };
 
@@ -157,7 +159,6 @@ namespace xlocomotion_editor
         selection                                   m_Sel;
         selection                                   m_EditKey{ -1 };    // the cell the inline temporaries belong to
         float                                       m_EditA = 0, m_EditB = 0;
-        std::string                                 m_EditText;
         xeditor::inspector_panel                    m_LocalInspector{ "Local Props" };
         selection                                   m_LocalBound{ -2 };
         std::string                                 m_LocalBefore;
@@ -257,7 +258,7 @@ namespace xlocomotion_editor
         xanim_package::anim_package* Package() noexcept { return m_PackageRef.empty() ? nullptr : xresource::g_Mgr.getResource(m_PackageRef); }
 
         // The package's clips (stable id, name), read from its descriptor: what the clip picker lists, how an id becomes a clip
-        struct clip_entry { std::uint64_t m_Id; std::string m_Name; };
+        struct clip_entry { std::uint64_t m_Id; std::string m_Name; std::vector<std::string> m_Events; };
         std::vector<clip_entry>                     m_ClipList;
         std::uint64_t                               m_ClipListOf = ~0ull;
         const std::vector<clip_entry>& Clips() noexcept
@@ -272,7 +273,12 @@ namespace xlocomotion_editor
             if (Info.empty()) return m_ClipList;
             xanim_package_desc::descriptor PD; xproperty::settings::context C;
             if (PD.Serialize(true, (std::filesystem::path(Info).parent_path() / L"Descriptor.txt").wstring(), C)) return m_ClipList;
-            for (auto& S : PD.m_ImportSources) for (auto& Clip : S.m_Clips) if (!Clip.m_bDelete) m_ClipList.push_back({ xanim_package_desc::ClipId(S, Clip), Clip.m_Name });
+            for (auto& S : PD.m_ImportSources) for (auto& Clip : S.m_Clips) if (!Clip.m_bDelete)
+            {
+                clip_entry E{ xanim_package_desc::ClipId(S, Clip), Clip.m_Name };
+                for (auto& Ev : Clip.m_Events) if (!Ev.m_Name.empty() && std::find(E.m_Events.begin(), E.m_Events.end(), Ev.m_Name) == E.m_Events.end()) E.m_Events.push_back(Ev.m_Name);
+                m_ClipList.push_back(std::move(E));
+            }
             return m_ClipList;
         }
         std::string ClipName(std::uint64_t Id) noexcept { if (!Id) return {}; for (auto& E : Clips()) if (E.m_Id == Id) return E.m_Name; return {}; }
@@ -384,13 +390,16 @@ namespace xlocomotion_editor
                 {
                     auto& Clip = pP->getClips()[c]; const double L = Clip.m_FPS > 0 ? double(Clip.m_nFrames) / Clip.m_FPS : 0;
                     const auto* pS = &pD->m_States[pD->FindState(m_RT.m_Active)];
+                    const double a = L > 0 && pS->m_bLoop ? std::fmod(T0, L) : T0, b = a + tick_dt_v;
+                    const auto Crossed = [&](double t) { return (t > a && t <= b) || (L > 0 && b > L && t > a - L && t <= b - L); };
+                    if (pS->m_Exit == st::exit_kind::named && pS->m_ExitRhythm)
+                        if (const auto* pR = Rhythm(pS->m_ExitRhythm)) if (const auto* pT = Track(c, *pR))
+                            for (float d : pT->m_Down) if (Crossed(d)) { m_RT.Signal(m_Table, ld::ExitMarkerId(*pS)); Fired += pR->m_Name + " touch-down "; break; }
                     for (auto& E : pP->getClipEvents(c))
                     {
-                        const auto Crossed = [&](double a, double b) { return E.m_Time > a && E.m_Time <= b; };
-                        const double a = L > 0 && pS->m_bLoop ? std::fmod(T0, L) : T0, b = a + tick_dt_v;
-                        if (Crossed(a, b) || (L > 0 && b > L && Crossed(a - L, b - L)))
+                        if (Crossed(E.m_Time))
                         {
-                            if (pS->m_Exit == st::exit_kind::named && E.m_NameHash == xstrtool::CRC32(pS->m_ExitMarker)) { m_RT.Signal(m_Table, ld::MarkerId(pS->m_ExitMarker)); Fired += pS->m_ExitMarker + " "; }
+                            if (pS->m_Exit == st::exit_kind::named && !pS->m_ExitRhythm && E.m_NameHash == xstrtool::CRC32(pS->m_ExitMarker)) { m_RT.Signal(m_Table, ld::MarkerId(pS->m_ExitMarker)); Fired += pS->m_ExitMarker + " "; }
                             else Fired += std::format("#{:08X} ", E.m_NameHash);
                         }
                     }
@@ -537,7 +546,7 @@ namespace xlocomotion_editor
         void ExitEditor(int Row) noexcept
         {
             auto* pD = Desc(); auto& S = pD->m_States[Row];
-            if (!(m_EditKey == m_Sel)) { m_EditKey = m_Sel; m_EditA = S.m_Length; m_EditText = S.m_ExitMarker; }
+            if (!(m_EditKey == m_Sel)) { m_EditKey = m_Sel; m_EditA = S.m_Length; }
             int Cur = int(S.m_Exit);
             ImGui::SetNextItemWidth(S.m_Exit == st::exit_kind::immediate ? ImGui::GetContentRegionAvail().x : 84);
             if (ImGui::Combo("##exit", &Cur, "any time\0at its end\0on a marker\0"))
@@ -551,13 +560,27 @@ namespace xlocomotion_editor
             else if (S.m_Exit == st::exit_kind::named)
             {
                 ImGui::SameLine(0, 2); ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-                char Buf[128]; std::snprintf(Buf, sizeof Buf, "%s", m_EditText.c_str());
-                if (ImGui::InputTextWithHint("##marker", "marker", Buf, sizeof Buf)) m_EditText = Buf;
-                if (ImGui::IsItemDeactivatedAfterEdit()) Edit("Edit exit", [&](ld::descriptor& D) { D.m_States[Row].m_ExitMarker = m_EditText; });
+                if (!ImGui::BeginCombo("##marker", ExitMarkerText(S).c_str(), ImGuiComboFlags_HeightLarge)) return;
+                const auto Set = [&](std::string Event, std::uint32_t Rhythm) { Edit("Edit exit", [&](ld::descriptor& D) { D.m_States[Row].m_ExitMarker = Event; D.m_States[Row].m_ExitRhythm = Rhythm; }); };
+                ImGui::SeparatorText("A touch-down of");    // generated from the subject's motion (R237): the switch waits for a planted foot
+                for (auto& R : pD->m_Rhythms) if (ImGui::Selectable((R.m_Name + "##r").c_str(), S.m_ExitRhythm == R.m_Id)) { Set({}, R.m_Id); break; }
+                if (pD->m_Rhythms.empty()) ImGui::TextDisabled("No rhythm channels: add them in the Descriptor panel (Rhythms)");
+                ImGui::SeparatorText("An event of its clip");
+                const auto Clip = ClipName(S.m_Clip); const clip_entry* pC = nullptr; for (auto& E : Clips()) if (E.m_Id == S.m_Clip) pC = &E;
+                if (pC) for (auto& Ev : pC->m_Events) if (ImGui::Selectable((Ev + "##e").c_str(), !S.m_ExitRhythm && S.m_ExitMarker == Ev)) { Set(Ev, 0); break; }
+                if (!pC || pC->m_Events.empty()) ImGui::TextDisabled(Clip.empty() ? "No clip: pick one in Local Props" : "Its clip has no events (add them in the package editor)");
+                ImGui::EndCombo();
             }
         }
 
-        std::string ExitText(const ld::state& S) { return S.m_Exit == st::exit_kind::immediate ? "any time" : S.m_Exit == st::exit_kind::at_end ? std::format("at its end, {:g} s", S.m_Length) : "on " + (S.m_ExitMarker.empty() ? std::string("(no marker)") : S.m_ExitMarker); }
+        // What a named exit waits for, in words
+        std::string ExitMarkerText(const ld::state& S) noexcept
+        {
+            if (S.m_ExitRhythm) { const auto* pR = Rhythm(S.m_ExitRhythm); return pR ? pR->m_Name + " touch-down" : "(a channel the subject no longer has)"; }
+            return S.m_ExitMarker.empty() ? "(pick a marker)" : S.m_ExitMarker;
+        }
+
+        std::string ExitText(const ld::state& S) { return S.m_Exit == st::exit_kind::immediate ? "any time" : S.m_Exit == st::exit_kind::at_end ? std::format("at its end, {:g} s", S.m_Length) : "on " + ExitMarkerText(S); }
 
         void AddState(int At, const ld::state* pCopy) noexcept
         {
@@ -1033,6 +1056,21 @@ namespace xlocomotion_editor
                 Out += " | ";
             }
             return Out;
+        }
+        case kind::exit:
+        {
+            std::string C, E; GetArg(m_Parser, m_hA, A); GetArg(m_Parser, m_hB, B); GetArg(m_Parser, m_hC, C); GetArg(m_Parser, m_hD, E);
+            const int r = [&] { for (int k = 0; k < int(pD->m_States.size()); ++k) if (pD->m_States[k].m_Name == A) return k; return -1; }();
+            if (r < 0) return "LocoExit: no state named " + A;
+            std::uint32_t Rid = 0; if (!B.empty()) { for (auto& R : pD->m_Rhythms) if (R.m_Name == B) Rid = R.m_Id; if (!Rid) return "LocoExit: no rhythm channel named " + B; }
+            m_S.Edit("Edit exit", [&](ld::descriptor& D)
+            {
+                auto& S = D.m_States[r]; S.m_ExitRhythm = Rid; S.m_ExitMarker = C;
+                S.m_Exit = Rid || !C.empty() ? st::exit_kind::named : !E.empty() ? st::exit_kind::at_end : st::exit_kind::immediate;
+                if (!E.empty()) S.m_Length = float(std::atof(E.c_str()));
+            });
+            m_S.ApplyEdits();       // the run decides on the edited table from its next tick
+            return A + ": exit " + m_S.ExitText(m_S.Desc()->m_States[r]);
         }
         case kind::stop:    m_S.Stop(); std::fill(m_S.m_Override.begin(), m_S.m_Override.end(), char(0)); return "stopped";
         case kind::restart: m_S.Start(session::play::paused); return "restarted: " + m_S.StateName(m_S.m_RT.m_Active);

@@ -116,7 +116,8 @@ namespace xlocomotion_desc
         std::string                 m_Name;
         std::vector<condition>      m_Conditions;           // all must hold
         st::exit_kind               m_Exit = st::exit_kind::immediate;
-        std::string                 m_ExitMarker;           // named: the marker (a timeline event) that opens the exit
+        std::string                 m_ExitMarker;           // named: the clip event that opens the exit
+        std::uint32_t               m_ExitRhythm = 0;       // named: or a rhythm channel's id - its next touch-down opens the exit (switch only at a planted foot, R238)
         float                       m_Length = 0;           // at its end: seconds
         st::while_closed            m_WhileClosed = st::while_closed::expire;
         std::vector<std::uint32_t>  m_BreakLock;            // state ids that may interrupt while the exit is closed
@@ -131,6 +132,7 @@ namespace xlocomotion_desc
         , obj_member<"Conditions",  &state::m_Conditions, member_flags<flags::DONT_SHOW>>
         , obj_member<"Exit",        &state::m_Exit, member_enum_span<exit_v>, member_flags<flags::DONT_SHOW>>
         , obj_member<"ExitMarker",  &state::m_ExitMarker, member_flags<flags::DONT_SHOW>>
+        , obj_member<"ExitRhythm",  &state::m_ExitRhythm, member_flags<flags::DONT_SHOW>>
         , obj_member<"Length",      &state::m_Length, member_flags<flags::DONT_SHOW>>
         , obj_member<"RequestsWhileHeld", &state::m_WhileClosed, member_enum_span<while_closed_v>, member_help<"A state that wins while the exit is closed: Expire = asked again when it opens; Latch = kept and taken when it opens">>
         , obj_member<"BreakLock",   &state::m_BreakLock, member_flags<flags::DONT_SHOW>>
@@ -151,6 +153,9 @@ namespace xlocomotion_desc
         std::uint32_t H = 2166136261u; for (unsigned char c : Name) H = (H ^ c) * 16777619u; return Name.empty() ? 0 : (H ? H : 1);
     }
 
+    // The marker id a named exit waits for: its clip event's, or its rhythm channel's touch-down (channel ids and event names never collide: '#')
+    inline std::uint32_t ExitMarkerId(const state& S) noexcept { return S.m_ExitRhythm ? MarkerId("#touchdown" + std::to_string(S.m_ExitRhythm)) : MarkerId(S.m_ExitMarker); }
+
     struct descriptor : xresource_pipeline::descriptor::base
     {
         using parent = xresource_pipeline::descriptor::base;
@@ -163,7 +168,8 @@ namespace xlocomotion_desc
             for (auto& S : m_States)
             {
                 for (auto& C : S.m_Conditions) if (FindInput(C.m_Input) < 0) Errors.push_back("State " + S.m_Name + ": a condition tests an input that does not exist");
-                if (S.m_Exit == st::exit_kind::named && S.m_ExitMarker.empty()) Errors.push_back("State " + S.m_Name + ": exits on a named marker but names none");
+                if (S.m_Exit == st::exit_kind::named && S.m_ExitMarker.empty() && !S.m_ExitRhythm) Errors.push_back("State " + S.m_Name + ": exits on a marker but names no clip event or rhythm channel");
+                if (S.m_ExitRhythm && [&] { for (auto& R : m_Rhythms) if (R.m_Id == S.m_ExitRhythm) return false; return true; }()) Errors.push_back("State " + S.m_Name + ": exits on a rhythm channel the subject no longer has");
             }
         }
 
@@ -177,7 +183,7 @@ namespace xlocomotion_desc
             for (int r = 0; r < int(m_States.size()); ++r)         // the row order is the priority: the top row wins
             {
                 auto& S = m_States[r];
-                st::state_def D{ S.m_Id, S.m_Name, int(m_States.size()) - r, {}, S.m_Exit, MarkerId(S.m_ExitMarker), S.m_Length, S.m_WhileClosed, S.m_BreakLock };
+                st::state_def D{ S.m_Id, S.m_Name, int(m_States.size()) - r, {}, S.m_Exit, ExitMarkerId(S), S.m_Length, S.m_WhileClosed, S.m_BreakLock };
                 for (auto& C : S.m_Conditions) if (const int i = FindInput(C.m_Input); i >= 0) D.m_When.push_back({ i, C.m_Op, C.m_A, C.m_B });
                 T.m_States.push_back(std::move(D));
             }
