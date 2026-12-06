@@ -16,8 +16,12 @@ namespace xlocomotion
 {
     // The state table the game runs (Locomotion editor: the same decisions in game as in its preview). The compiler writes it into the
     // controller's files as text (xanimation::state::ToText) with one "play" line after each state: what it plays
-    //   play <state id> <loop 0|1> <blend in s> <exit event: its name's CRC32, 0 none> <pose match 0|1> <clip name>
+    //   play  <state id> <loop 0|1> <blend in s> <exit event: its name's CRC32, 0 none> <pose match 0|1> <clip name>
+    //   space <state id> <X input index> <Y input index, -1: a line>      (a blend space: its clips follow as points)
+    //   point <state id> <x> <y> <clip name>
+    // The table nests sub-states (xanimation::state "sub" / "end"); a sub-state's play line names no clip (its active child plays).
     inline constexpr const char* states_file_v = "states.txt";
+    struct space_point { float m_X = 0, m_Y = 0; std::string m_Clip; };
     struct state_play
     {
         std::uint32_t   m_State = 0;
@@ -26,28 +30,50 @@ namespace xlocomotion
         float           m_BlendIn = 0.2f;
         std::uint32_t   m_ExitEvent = 0;        // the clip event (CRC32 of its name) that opens a named exit; 0: none (a rhythm exit: its clip's end)
         bool            m_bPoseMatch = false;
+        int             m_AxisX = -1, m_AxisY = -1;     // a blend space's inputs (indices into the table's inputs); X -1: not a blend space
+        std::vector<space_point> m_Points;
     };
-    inline std::string PlayLine(const state_play& P) { return std::format("play\t{}\t{}\t{}\t{}\t{}\t{}\n", P.m_State, int(P.m_bLoop), P.m_BlendIn, P.m_ExitEvent, int(P.m_bPoseMatch), P.m_Clip); }
+    inline std::string PlayLine(const state_play& P)
+    {
+        std::string S = std::format("play\t{}\t{}\t{}\t{}\t{}\t{}\n", P.m_State, int(P.m_bLoop), P.m_BlendIn, P.m_ExitEvent, int(P.m_bPoseMatch), P.m_Clip);
+        if (P.m_AxisX >= 0) S += std::format("space\t{}\t{}\t{}\n", P.m_State, P.m_AxisX, P.m_AxisY);
+        for (auto& Pt : P.m_Points) S += std::format("point\t{}\t{}\t{}\t{}\n", P.m_State, Pt.m_X, Pt.m_Y, Pt.m_Clip);
+        return S;
+    }
     struct states
     {
         xanimation::state::table    m_Table;
-        std::vector<state_play>     m_Play;     // one per state, in the table's order
+        std::vector<state_play>     m_Play;     // one per state of every level (Play(id) finds it)
+        const state_play* Play(std::uint32_t Id) const noexcept { for (auto& P : m_Play) if (P.m_State == Id) return &P; return nullptr; }
         // false: Why says what is wrong (the line)
         bool FromText(std::string_view Text, std::string& Why)
         {
-            std::vector<std::pair<int, std::string>> Extra;
+            std::vector<std::pair<std::uint32_t, std::string>> Extra;
             if (!xanimation::state::FromText(Text, m_Table, Why, &Extra)) return false;
-            m_Play.assign(m_Table.m_States.size(), {});
-            for (std::size_t i = 0; i < m_Play.size(); ++i) m_Play[i].m_State = m_Table.m_States[i].m_Id;
+            m_Play.clear();
+            const auto Num = [](std::string_view s, auto& V) { return std::from_chars(s.data(), s.data() + s.size(), V).ec == std::errc{}; };
+            const auto At = [&](std::uint32_t Id) -> state_play& { for (auto& P : m_Play) if (P.m_State == Id) return P; auto& P = m_Play.emplace_back(); P.m_State = Id; return P; };
             for (auto& [i, L] : Extra)
             {
-                const auto F = xanimation::state::TextFields(L);
-                if (F[0] != "play") continue;
-                state_play P; int Loop = 1, Pm = 0;
-                const auto Num = [](std::string_view s, auto& V) { return std::from_chars(s.data(), s.data() + s.size(), V).ec == std::errc{}; };
-                if (F.size() != 7 || !Num(F[1], P.m_State) || !Num(F[2], Loop) || !Num(F[3], P.m_BlendIn) || !Num(F[4], P.m_ExitEvent) || !Num(F[5], Pm)) { Why = "a play line: " + L; return false; }
-                P.m_bLoop = Loop != 0; P.m_bPoseMatch = Pm != 0; P.m_Clip = F[6];
-                if (const int s = m_Table.Find(P.m_State); s >= 0) m_Play[std::size_t(s)] = std::move(P);
+                const auto F = xanimation::state::TextFields(L); std::uint32_t Id = 0;
+                if (F[0] == "play")
+                {
+                    state_play P; int Loop = 1, Pm = 0;
+                    if (F.size() != 7 || !Num(F[1], P.m_State) || !Num(F[2], Loop) || !Num(F[3], P.m_BlendIn) || !Num(F[4], P.m_ExitEvent) || !Num(F[5], Pm)) { Why = "a play line: " + L; return false; }
+                    auto& Q = At(P.m_State); Q.m_bLoop = Loop != 0; Q.m_bPoseMatch = Pm != 0; Q.m_Clip = F[6]; Q.m_BlendIn = P.m_BlendIn; Q.m_ExitEvent = P.m_ExitEvent;
+                }
+                else if (F[0] == "space")
+                {
+                    int x = -1, y = -1;
+                    if (F.size() != 4 || !Num(F[1], Id) || !Num(F[2], x) || !Num(F[3], y) || x < 0 || x >= int(m_Table.m_Inputs.size()) || y >= int(m_Table.m_Inputs.size())) { Why = "a space line: " + L; return false; }
+                    auto& Q = At(Id); Q.m_AxisX = x; Q.m_AxisY = y;
+                }
+                else if (F[0] == "point")
+                {
+                    space_point Pt;
+                    if (F.size() != 5 || !Num(F[1], Id) || !Num(F[2], Pt.m_X) || !Num(F[3], Pt.m_Y)) { Why = "a point line: " + L; return false; }
+                    Pt.m_Clip = F[4]; At(Id).m_Points.push_back(std::move(Pt));
+                }
             }
             return true;
         }

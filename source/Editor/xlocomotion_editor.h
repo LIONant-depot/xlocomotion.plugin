@@ -108,9 +108,9 @@ namespace xlocomotion_editor
     // The preview run, driven from the console (tests, the AI): queries, never undoable, never dirty the resource
     struct run_cmd : xundo::query_command_base
     {
-        enum class kind { input, step, trace, restart, select, stop, rhythm, exit, timeline };
+        enum class kind { input, step, trace, restart, select, stop, rhythm, exit, timeline, open, add, del, blend, newinput };
         session& m_S; kind m_Kind; const char* m_pHelp;
-        xcmdline::parser::handle m_hA, m_hB, m_hC, m_hD;
+        xcmdline::parser::handle m_hA, m_hB, m_hC, m_hD, m_hE, m_hF;
         run_cmd(xundo::system& System, session& S, kind K, const char* pName, const char* pHelp) noexcept
             : query_command_base(System, pName, nullptr), m_S(S), m_Kind(K), m_pHelp(pHelp) { RegisterArguments(); }
         const char* getCommandHelp() const noexcept override { return m_pHelp; }
@@ -121,6 +121,14 @@ namespace xlocomotion_editor
             if (m_Kind == kind::timeline) m_hA = m_Parser.addOption("Plan", "An edit as a drag makes it: \"rev N; key row item tick; seg row item start end 0 0 0\" (6000 ticks per second); without it: the rows and their items", false, 1);
             if (m_Kind == kind::step)  m_hA = m_Parser.addOption("Ticks", "Simulation ticks to run (default 1)", false, 1);
             if (m_Kind == kind::select) { m_hA = m_Parser.addOption("State", "The state's name", false, 1); m_hB = m_Parser.addOption("Input", "Its condition on this input (or, without -State, the input itself)", false, 1); m_hC = m_Parser.addOption("Exit", "1: its exit cell", false, 1); }
+            if (m_Kind == kind::open)  m_hA = m_Parser.addOption("State", "A sub-state: the table shown becomes its states; '..' one level up; none: the top table", false, 1);
+            if (m_Kind == kind::add)   { m_hA = m_Parser.addOption("Name", "The new state's name (unique)", true, 1); m_hB = m_Parser.addOption("In", "The sub-state it goes inside (none: the table shown)", false, 1);
+                                         m_hC = m_Parser.addOption("Pose", "clip | blend | sub (default clip); -Clip names a clip of the package", false, 1); m_hD = m_Parser.addOption("When", "Its conditions: \"Speed > 3; Move Intent == 1; Jump became_true; Speed between 1 2\"", false, 1);
+                                         m_hE = m_Parser.addOption("Clip", "The clip it plays (by name)", false, 1); m_hF = m_Parser.addOption("BreakBy", "States (comma separated) that may interrupt it while its exit is closed", false, 1); }
+            if (m_Kind == kind::del)   m_hA = m_Parser.addOption("State", "The state (and the states inside it)", true, 1);
+            if (m_Kind == kind::blend) { m_hA = m_Parser.addOption("State", "A blend space state", true, 1); m_hB = m_Parser.addOption("AxisX", "The input on its X axis", false, 1); m_hC = m_Parser.addOption("AxisY", "The input on its Y axis ('none': a line)", false, 1);
+                                         m_hD = m_Parser.addOption("Add", "A clip at a point: \"Walk_Left -1 0\"", false, 1); m_hE = m_Parser.addOption("Clear", "1: no points", false, 1); }
+            if (m_Kind == kind::newinput) { m_hA = m_Parser.addOption("Name", "The new input's name", true, 1); m_hB = m_Parser.addOption("Type", "Float (default) | Bool | Int", false, 1); }
         }
         std::string Query() noexcept override;
     };
@@ -138,6 +146,11 @@ namespace xlocomotion_editor
         run_cmd m_CmdTimeline{ m_Undo, *this, run_cmd::kind::timeline, "LocoTimeline", "The Timeline tab of the selected state: its rows and items (ticks, 6000 per second), or -Plan to edit them as a drag would (the exit's key, a blend's end)" };
         run_cmd m_CmdStop   { m_Undo, *this, run_cmd::kind::stop,    "LocoStop",    "Stops the run and turns every Input Watch override off. Usage: LocoStop" };
         run_cmd m_CmdRestart{ m_Undo, *this, run_cmd::kind::restart, "LocoRestart", "Restarts the run from the first state, paused. Usage: LocoRestart" };
+        run_cmd m_CmdOpen   { m_Undo, *this, run_cmd::kind::open,    "LocoOpen",    "Shows a sub-state's own table in Conditions (the breadcrumb says where). Usage: LocoOpen -State Move / LocoOpen -State .. / LocoOpen (the top table); returns the path and the rows" };
+        run_cmd m_CmdAdd    { m_Undo, *this, run_cmd::kind::add,     "LocoAdd",     "Adds a state at the bottom of a table (an undoable edit). Usage: LocoAdd -Name Walk [-In Move] [-Pose clip|blend|sub] [-Clip Walk_Forward] [-When \"Speed > 0.1; Move Intent == 1\"] [-BreakBy Fall]" };
+        run_cmd m_CmdDel    { m_Undo, *this, run_cmd::kind::del,     "LocoDelete",  "Deletes a state and the states inside it (an undoable edit). Usage: LocoDelete -State Walk" };
+        run_cmd m_CmdBlend  { m_Undo, *this, run_cmd::kind::blend,   "LocoBlend",   "A blend space state: sets its axes / adds clips at points (undoable), then lists its points and their weights at the Input Watch values. Usage: LocoBlend -State Walk [-AxisX DirX] [-AxisY DirZ] [-Add \"Walk_Left -1 0\"] [-Clear 1]" };
+        run_cmd m_CmdNewIn  { m_Undo, *this, run_cmd::kind::newinput, "LocoNewInput", "Adds an input (an undoable edit; it shows in Input Watch). Usage: LocoNewInput -Name DirX [-Type Float|Bool|Int]" };
 
         // the preview (the Skin editor's runtime, reused)
         xgeom_skin_editor::preview::runtime         m_Preview;
@@ -168,9 +181,13 @@ namespace xlocomotion_editor
 
         // the run (one evaluator: xanimation::state, the same the game runs)
         st::table                                   m_Table;
-        st::runtime                                 m_RT;
+        st::machine                                 m_RT;               // the path (sub-states: one level per nested table)
         st::snapshot                                m_Snap;
-        std::vector<st::decision_trace>             m_Trace;            // one per tick
+        std::vector<std::vector<st::decision_trace>> m_Trace;           // per tick, one decision per level that decided
+        std::vector<std::vector<std::uint32_t>>     m_Paths;            // per tick, the active path after it
+        std::uint32_t                               m_Level = 0;        // the table the Conditions panel shows: a sub-state's id, 0 the top table
+        double                                      m_Phase = 0;        // a blend space leaf: its clips' shared phase (cycles; its clock runs at the blend's length)
+        int                                         m_PointSel = -1, m_PointDrag = -1; bool m_bSampleDrag = false; float m_DragX = 0, m_DragY = 0;      // the blend space canvas
         std::vector<st::snapshot>                   m_Snaps;            // the inputs each tick decided on (the cells' colours when inspecting)
         std::vector<std::string>                    m_Fired;            // per tick: the clip events that fired
         play                                        m_Play = play::stopped;
@@ -219,6 +236,8 @@ namespace xlocomotion_editor
                 else if (Path.ends_with("StartInStep")) { bHandled = true; StartInStepField(); }
                 else if (const auto k = Path.find("BlendFrom["); k != std::string_view::npos && Path.ends_with("/From")) { bHandled = true; BlendFromField(std::atoi(std::string(Path.substr(k + 10)).c_str())); }
                 else if (Path.ends_with("/Clip") || Path == "Clip") { bHandled = true; ClipField(); }
+                else if (Path.ends_with("BlendSpace")) { bHandled = true; BlendSpaceField(); }
+                else if (Path.ends_with("SubStates")) { bHandled = true; SubStatesField(); }
             };
             m_LocalInspector.m_Inspector.m_OnCustomRenderReplaceValue.Register(m_OnLocalCustom);
             m_OnDescCustom = [this](xproperty::inspector& I, const xproperty::type::object& O, void* p, std::string_view Path, const xproperty::any& V, bool& bHandled)
@@ -278,7 +297,66 @@ namespace xlocomotion_editor
             auto* pD = Desc();
             m_Table = pD ? pD->ToTable() : st::table{};
             m_RT.Begin(m_Table); m_Snap.Init(m_Table); SyncInputs();
-            m_Trace.clear(); m_Snaps.clear(); m_Fired.clear(); m_iInspect = -1; m_Acc = 0; ++m_TableRev; m_Play = play::stopped; m_ClipOffset = 0; m_bInStep = false; m_MatchError = -1; m_bBlendCut = false; m_RT.m_BlendLeft = 0; m_XFade.m_bActive = false;
+            m_Trace.clear(); m_Paths.clear(); m_Snaps.clear(); m_Fired.clear(); m_iInspect = -1; m_Acc = 0; ++m_TableRev; m_Play = play::stopped; m_ClipOffset = 0; m_bInStep = false; m_MatchError = -1; m_bBlendCut = false; m_RT.SetBlend(0); m_XFade.m_bActive = false; m_Phase = 0;
+        }
+        // the path's ids (root first)
+        std::vector<std::uint32_t> PathIds() const { std::vector<std::uint32_t> V; for (auto& L : m_RT.m_Levels) V.push_back(L.m_Active); return V; }
+        const st::runtime& LeafRT() const noexcept { static const st::runtime None; return m_RT.m_Levels.empty() ? None : m_RT.m_Levels.back(); }
+        std::string PathText(const std::vector<std::uint32_t>& P) noexcept { std::string S; for (auto Id : P) S += (S.empty() ? "" : "/") + StateName(Id); return S.empty() ? "-" : S; }
+
+        // The rows of the table shown (indices into the descriptor's states)
+        std::vector<int> LevelRows() noexcept { auto* pD = Desc(); return pD ? pD->Rows(m_Level) : std::vector<int>{}; }
+        // The columns, the start and the fallback of the table shown (the top table's, or the sub-state's own)
+        std::vector<std::uint32_t>& ColumnIds(ld::descriptor& D) noexcept { const int p = m_Level ? D.FindState(m_Level) : -1; return p >= 0 ? D.m_States[std::size_t(p)].m_SubColumns : D.m_Columns; }
+        std::uint32_t& InitialRef(ld::descriptor& D) noexcept { const int p = m_Level ? D.FindState(m_Level) : -1; return p >= 0 ? D.m_States[std::size_t(p)].m_SubInitial : D.m_Initial; }
+        std::uint32_t& FallbackRef(ld::descriptor& D) noexcept { const int p = m_Level ? D.FindState(m_Level) : -1; return p >= 0 ? D.m_States[std::size_t(p)].m_SubFallback : D.m_Fallback; }
+        // The table's start state: its own, else its top row
+        std::uint32_t LevelInitial(ld::descriptor& D, std::uint32_t Level) noexcept
+        {
+            const int p = Level ? D.FindState(Level) : -1; const std::uint32_t I = p >= 0 ? D.m_States[std::size_t(p)].m_SubInitial : Level ? 0 : D.m_Initial;
+            const auto R = D.Rows(Level); for (int i : R) if (D.m_States[std::size_t(i)].m_Id == I) return I;
+            return R.empty() ? 0 : D.m_States[std::size_t(R.front())].m_Id;
+        }
+        // Show a table: the top one (0) or a sub-state's; the selection goes to its first row
+        void OpenLevel(std::uint32_t Level) noexcept
+        {
+            auto* pD = Desc(); if (!pD) return;
+            if (Level && (pD->FindState(Level) < 0 || pD->m_States[std::size_t(pD->FindState(Level))].m_Pose != ld::pose_kind::sub_states)) Level = 0;
+            m_Level = Level; const auto R = pD->Rows(Level);
+            m_Sel = { R.empty() ? -1 : R.front() }; m_LocalBound = { -2 };
+        }
+        // The breadcrumb's states (top first) down to the table shown
+        std::vector<std::uint32_t> LevelChain() noexcept
+        {
+            std::vector<std::uint32_t> C; auto* pD = Desc(); if (!pD) return C;
+            for (std::uint32_t L = m_Level; L && C.size() < 32; ) { C.insert(C.begin(), L); const int i = pD->FindState(L); L = i < 0 ? 0 : pD->m_States[std::size_t(i)].m_Parent; }
+            return C;
+        }
+        // What a state shows when it is the one looked at: a sub-state descends its start states to the leaf that would play
+        std::uint32_t LeafOf(std::uint32_t Id) noexcept
+        {
+            auto* pD = Desc(); if (!pD) return Id;
+            for (int n = 0; n < 32; ++n) { const int i = pD->FindState(Id); if (i < 0 || pD->m_States[std::size_t(i)].m_Pose != ld::pose_kind::sub_states || pD->Rows(Id).empty()) break; Id = LevelInitial(*pD, Id); }
+            return Id;
+        }
+        // The Input Watch values, by input index (what a blend space samples in the preview)
+        std::vector<float> InputValues() noexcept { SyncInputs(); std::vector<float> V; for (int i = 0; i < int(m_Override.size()); ++i) V.push_back(InputValue(i)); return V; }
+        // A blend space's clips (package indices) and weights at the values the preview runs on; the cycle length
+        struct blend_now { std::vector<int> m_Clip; std::vector<float> m_W, m_Len; float m_Length = 0; int m_Main = -1; };
+        blend_now BlendNow(const ld::state& S) noexcept
+        {
+            blend_now B; auto* pD = Desc(); auto* pP = Package(); if (!pD) return B;
+            const auto V = m_Play != play::stopped && !m_Snaps.empty() ? m_Snaps.back().m_Values : InputValues();
+            pD->BlendWeights(S, V, B.m_W);
+            float Best = -1;
+            for (std::size_t k = 0; k < S.m_Points.size(); ++k)
+            {
+                const auto N = ClipName(S.m_Points[k].m_Clip); const int c = pP && !N.empty() ? pP->findClipIndex(xstrtool::CRC32(N)) : -1;
+                const float L = c >= 0 && pP->getClips()[c].m_FPS > 0 ? float(pP->getClips()[c].m_nFrames) / pP->getClips()[c].m_FPS : 0.0f;
+                B.m_Clip.push_back(c); B.m_Len.push_back(L); if (c >= 0) B.m_Length += B.m_W[k] * L;
+                if (c >= 0 && B.m_W[k] > Best) { Best = B.m_W[k]; B.m_Main = c; }
+            }
+            return B;
         }
         void Start(play P) noexcept { Stop(); m_Play = P; }
 
@@ -288,9 +366,12 @@ namespace xlocomotion_editor
             auto* pD = Desc(); if (!pD) return;
             m_Table = pD->ToTable(); SyncInputs();
             if (m_Snap.m_Values.size() != m_Table.m_Inputs.size()) m_Snap.Init(m_Table);
-            if (m_Table.Find(m_RT.m_Active) < 0) m_RT.Begin(m_Table);
+            bool bPath = !m_RT.m_Levels.empty();        // the path still in the edited table (else: from the start)
+            for (std::size_t k = 0; k < m_RT.m_Levels.size() && bPath; ++k) { const auto* p = m_RT.Level(m_Table, k); bPath = p && p->Find(m_RT.m_Levels[k].m_Active) >= 0; }
+            if (!bPath) m_RT.Begin(m_Table);
             ++m_TableRev;
-            if (m_Sel.m_Row >= int(pD->m_States.size())) m_Sel = { std::max(0, int(pD->m_States.size()) - 1) };
+            if (m_Level && (pD->FindState(m_Level) < 0 || pD->m_States[std::size_t(pD->FindState(m_Level))].m_Pose != ld::pose_kind::sub_states)) OpenLevel(0);
+            if (m_Sel.m_Row >= int(pD->m_States.size()) || (m_Sel.m_Row >= 0 && pD->m_States[std::size_t(m_Sel.m_Row)].m_Parent != m_Level)) { const auto R = pD->Rows(m_Level); m_Sel = { R.empty() ? -1 : R.front() }; }
             if (m_Sel.m_Input >= int(pD->m_Inputs.size())) m_Sel.m_Input = -1, m_Sel.m_bHeader = false;
         }
 
@@ -334,6 +415,8 @@ namespace xlocomotion_editor
         {
             auto* pD = Desc(); auto* pP = Package(); if (!pD || !pP) return -1;
             const int i = pD->FindState(StateId); if (i < 0) return -1;
+            if (pD->m_States[i].m_Pose == ld::pose_kind::blend_space) return BlendNow(pD->m_States[i]).m_Main;      // (a blend space: its heaviest clip now - events, rhythm, the timeline)
+            if (pD->m_States[i].m_Pose == ld::pose_kind::sub_states) return -1;
             const auto Name = ClipName(pD->m_States[i].m_Clip);
             return Name.empty() ? -1 : pP->findClipIndex(xstrtool::CRC32(Name));
         }
@@ -448,56 +531,75 @@ namespace xlocomotion_editor
             SyncInputs();
             m_Snap.m_Values.resize(m_Table.m_Inputs.size()); m_Snap.m_Prev.resize(m_Table.m_Inputs.size());
             for (int i = 0; i < int(m_Snap.m_Values.size()); ++i) m_Snap.m_Values[i] = InputValue(i);
-            const std::uint32_t Before = m_RT.m_Active; const double T0 = m_RT.m_TimeInState + m_ClipOffset; const bool bWasBlending = m_RT.m_BlendLeft > 0;
+            const std::uint32_t Before = m_RT.Leaf(); const bool bWasBlending = LeafRT().m_BlendLeft > 0;
+            const int bi0 = pD->FindState(Before); const bool bBlendBefore = bi0 >= 0 && pD->m_States[std::size_t(bi0)].m_Pose == ld::pose_kind::blend_space;
+            // the leaf's clip time before this tick (a blend space: its heaviest clip at the shared phase)
+            const auto ClipTime = [&](std::uint32_t Id, double TimeInState, double Phase) -> double
+            {
+                const int i = pD->FindState(Id); if (i < 0 || pD->m_States[std::size_t(i)].m_Pose != ld::pose_kind::blend_space) return TimeInState + m_ClipOffset;
+                const auto B = BlendNow(pD->m_States[std::size_t(i)]); const int c = B.m_Main; float Lc = 0;
+                for (std::size_t k = 0; k < B.m_Clip.size(); ++k) if (B.m_Clip[k] == c) Lc = B.m_Len[k];
+                return (Phase - std::floor(Phase)) * Lc;
+            };
+            const double T0 = ClipTime(Before, LeafRT().m_TimeInState, m_Phase); const double Ph0 = m_Phase;
             m_Snaps.push_back(m_Snap);
             m_Trace.push_back(m_RT.Decide(m_Table, m_Snap, m_Trace.size() + 1));
             m_RT.Advance(m_Table, tick_dt_v); ++m_Ticks;
+            m_Paths.push_back(PathIds());
+            const std::uint32_t Leaf = m_RT.Leaf(); const int li = pD->FindState(Leaf);
+            const bool bBlendLeaf = li >= 0 && pD->m_States[std::size_t(li)].m_Pose == ld::pose_kind::blend_space;
             // entered a state: its clip starts at its start, or in step with a rhythm channel (the phase the previous clip had on it)
-            if (m_RT.m_Active != Before)
+            if (Leaf != Before)
             {
-                m_ClipOffset = 0; m_bInStep = false; m_MatchError = -1;
-                const int si = pD->FindState(m_RT.m_Active);
+                m_ClipOffset = 0; m_bInStep = false; m_MatchError = -1; m_Phase = 0;
+                const int si = li;
                 m_bBlendCut = si >= 0 && bWasBlending && pD->m_States[si].m_WhenInterrupting == ld::on_interrupt::cut;
-                m_RT.m_BlendLeft = si < 0 || m_bBlendCut ? 0 : pD->m_States[si].BlendTime(Before);     // the table's "wait" reads it
+                m_RT.SetBlend(si < 0 || m_bBlendCut ? 0 : pD->m_States[si].BlendTime(Before));     // the table's "wait" reads it
+                const double Tb = T0 + (bBlendBefore ? 0.0 : tick_dt_v);
                 if (const auto* pR = si >= 0 ? Rhythm(pD->m_States[si].m_StartInStep) : nullptr)
-                    if (const auto *pOld = Track(ClipOf(Before), *pR), *pNew = Track(ClipOf(m_RT.m_Active), *pR); pOld && pNew)
-                        if (const float Ph = pOld->Phase(float(T0 + tick_dt_v)); Ph >= 0)
-                            if (const float t = pNew->TimeInStep(Ph, pOld->Period(float(T0 + tick_dt_v))); t >= 0) { m_ClipOffset = t; m_bInStep = true; }
+                    if (const auto *pOld = Track(ClipOf(Before), *pR), *pNew = Track(ClipOf(Leaf), *pR); pOld && pNew)
+                        if (const float Ph = pOld->Phase(float(Tb)); Ph >= 0)
+                            if (const float t = pNew->TimeInStep(Ph, pOld->Period(float(Tb))); t >= 0) { m_ClipOffset = t; m_bInStep = true; }
                 // pose matched: the previous clip's pose at the switch (and its next frame: where it is heading) searched in the new clip
                 if (si >= 0 && pD->m_States[si].m_StartInStep == ld::start_pose_match_v)
-                    if (const auto *pOld = ClipPoses(ClipOf(Before)), *pNew = ClipPoses(ClipOf(m_RT.m_Active)); pOld && pNew && !pOld->empty())
+                    if (const auto *pOld = ClipPoses(ClipOf(Before)), *pNew = ClipPoses(ClipOf(Leaf)); pOld && pNew && !pOld->empty())
                     {
                         const auto& OC = Package()->getClips()[ClipOf(Before)]; const int n = int(pOld->size()); const int bi = pD->FindState(Before);
-                        const bool bLoop = bi >= 0 && pD->m_States[bi].m_bLoop; int f = int(std::lround((T0 + tick_dt_v) * OC.m_FPS));
+                        const bool bLoop = bi >= 0 && pD->m_States[bi].m_bLoop; int f = int(std::lround(Tb * OC.m_FPS));
                         f = bLoop ? ((f % n) + n) % n : std::clamp(f, 0, n - 1); const int f1 = bLoop ? (f + 1) % n : std::min(f + 1, n - 1);
-                        const auto& NC = Package()->getClips()[ClipOf(m_RT.m_Active)];
+                        const auto& NC = Package()->getClips()[ClipOf(Leaf)];
                         if (const auto M = xanimation::pose_match::Best(*pNew, NC.m_FPS, pD->m_States[si].m_bLoop, (*pOld)[std::size_t(f)], (*pOld)[std::size_t(f1)]); M.m_Frame >= 0) { m_ClipOffset = M.m_Time; m_MatchError = M.m_Error; }
                     }
+                if (bBlendLeaf)     // a blend space starts its shared phase where its heaviest clip would start
+                {
+                    const auto B = BlendNow(pD->m_States[std::size_t(li)]);
+                    for (std::size_t k = 0; k < B.m_Clip.size(); ++k) if (B.m_Clip[k] == B.m_Main && B.m_Len[k] > 0) m_Phase = m_ClipOffset / B.m_Len[k];
+                    m_ClipOffset = 0;
+                }
             }
-            // the clip's events crossed this tick (state instance time on the clip's own clock); a named exit opens on its marker
+            else if (bBlendLeaf) { const auto B = BlendNow(pD->m_States[std::size_t(li)]); if (B.m_Length > 1e-4f) m_Phase += tick_dt_v / B.m_Length; }
+            // the clip's events crossed this tick (on its own clock); a named exit of any state on the path opens on its marker
             std::string Fired;
-            if (m_RT.m_Active == Before)
-                if (auto* pP = Package(); pP) if (const int c = ClipOf(m_RT.m_Active); c >= 0)
+            if (Leaf == Before)
+                if (auto* pP = Package(); pP) if (const int c = ClipOf(Leaf); c >= 0)
                 {
                     auto& Clip = pP->getClips()[c]; const double L = Clip.m_FPS > 0 ? double(Clip.m_nFrames) / Clip.m_FPS : 0;
-                    const auto* pS = &pD->m_States[pD->FindState(m_RT.m_Active)];
-                    const double a = L > 0 && pS->m_bLoop ? std::fmod(T0, L) : T0, b = a + tick_dt_v;
-                    const auto Crossed = [&](double t) { return (t > a && t <= b) || (L > 0 && b > L && t > a - L && t <= b - L); };
-                    if (pS->m_Exit == st::exit_kind::named && pS->m_ExitRhythm)
-                        if (const auto* pR = Rhythm(pS->m_ExitRhythm)) if (const auto* pT = Track(c, *pR))
-                            for (float d : pT->m_Down) if (Crossed(d)) { m_RT.Signal(m_Table, ld::ExitMarkerId(*pS)); Fired += pR->m_Name + " touch-down "; break; }
-                    for (auto& E : pP->getClipEvents(c))
+                    const auto* pS = &pD->m_States[pD->FindState(Leaf)];
+                    const double a = L > 0 && (pS->m_bLoop || bBlendLeaf) ? std::fmod(T0, L) : T0;
+                    const double bb = a + (bBlendLeaf ? (m_Phase - Ph0) * L : tick_dt_v);      // (a blend space: the phase advanced, on this clip's length)
+                    const auto Crossed = [&](double t) { return (t > a && t <= bb) || (L > 0 && bb > L && t > a - L && t <= bb - L); };
+                    for (auto Id : m_RT.m_Levels.empty() ? std::vector<std::uint32_t>{} : PathIds())
                     {
-                        if (Crossed(E.m_Time))
-                        {
-                            if (pS->m_Exit == st::exit_kind::named && !pS->m_ExitRhythm && E.m_NameHash == xstrtool::CRC32(pS->m_ExitMarker)) { m_RT.Signal(m_Table, ld::MarkerId(pS->m_ExitMarker)); Fired += pS->m_ExitMarker + " "; }
-                            else Fired += std::format("#{:08X} ", E.m_NameHash);
-                        }
+                        const int k = pD->FindState(Id); if (k < 0) continue; const auto& X = pD->m_States[std::size_t(k)];
+                        if (X.m_Exit != st::exit_kind::named) continue;
+                        if (X.m_ExitRhythm) { if (const auto* pR = Rhythm(X.m_ExitRhythm)) if (const auto* pT = Track(c, *pR)) for (float d : pT->m_Down) if (Crossed(d)) { m_RT.Signal(m_Table, ld::ExitMarkerId(X)); Fired += pR->m_Name + " touch-down "; break; } }
+                        else for (auto& E : pP->getClipEvents(c)) if (Crossed(E.m_Time) && E.m_NameHash == xstrtool::CRC32(X.m_ExitMarker)) { m_RT.Signal(m_Table, ld::MarkerId(X.m_ExitMarker)); Fired += X.m_ExitMarker + " "; }
                     }
+                    for (auto& E : pP->getClipEvents(c)) if (Crossed(E.m_Time) && Fired.find(std::format("#{:08X}", E.m_NameHash)) == std::string::npos) { bool bNamed = false; for (auto Id : PathIds()) if (const int k = pD->FindState(Id); k >= 0 && E.m_NameHash == xstrtool::CRC32(pD->m_States[std::size_t(k)].m_ExitMarker)) bNamed = true; if (!bNamed) Fired += std::format("#{:08X} ", E.m_NameHash); }
                 }
             m_Fired.push_back(Fired);
             m_Snap.Next();
-            if (m_Trace.size() > 30 * 60) { m_Trace.erase(m_Trace.begin()); m_Snaps.erase(m_Snaps.begin()); m_Fired.erase(m_Fired.begin()); if (m_iInspect > 0) --m_iInspect; }     // (one minute kept)
+            if (m_Trace.size() > 30 * 60) { m_Trace.erase(m_Trace.begin()); m_Paths.erase(m_Paths.begin()); m_Snaps.erase(m_Snaps.begin()); m_Fired.erase(m_Fired.begin()); if (m_iInspect > 0) --m_iInspect; }     // (one minute kept)
         }
 
         void Render() noexcept override
@@ -513,12 +615,33 @@ namespace xlocomotion_editor
             descriptor_editor::Render();
         }
 
-        const st::decision_trace* Shown() const noexcept
+        int ShownTick() const noexcept { return m_Trace.empty() ? -1 : m_iInspect < 0 ? int(m_Trace.size()) - 1 : std::min(m_iInspect, int(m_Trace.size()) - 1); }
+        // The shown tick's decision of the table shown (nullptr: that table did not decide then - not on the path, or a level above switched)
+        const st::decision_trace* Shown() noexcept
         {
-            if (m_Trace.empty()) return nullptr;
-            return &m_Trace[m_iInspect < 0 ? m_Trace.size() - 1 : std::min<std::size_t>(m_iInspect, m_Trace.size() - 1)];
+            const int t = ShownTick(); auto* pD = Desc(); if (t < 0 || !pD) return nullptr;
+            for (auto& D : m_Trace[std::size_t(t)]) if (const int i = pD->FindState(D.m_Before); i >= 0 && pD->m_States[std::size_t(i)].m_Parent == m_Level) return &D;
+            return nullptr;
         }
+        // The shown tick's active path (the run's now when nothing was run yet)
+        std::vector<std::uint32_t> ShownPath() noexcept { const int t = ShownTick(); return t < 0 ? PathIds() : m_Paths[std::size_t(t)]; }
         std::string StateName(std::uint32_t Id) noexcept { if (auto* pD = Desc()) if (const int i = pD->FindState(Id); i >= 0) return pD->m_States[i].m_Name; return "-"; }
+        std::string InputName(std::uint32_t Id) noexcept { if (auto* pD = Desc()) if (const int i = pD->FindInput(Id); i >= 0) return pD->m_Inputs[std::size_t(i)].m_Name; return "-"; }
+        // The (nested) table a state is a row of
+        static const st::table* TableOf(const st::table& T, std::uint32_t Id) noexcept
+        {
+            for (auto& S : T.m_States) { if (S.m_Id == Id) return &T; if (!S.m_Sub.empty()) if (const auto* p = TableOf(S.m_Sub.front(), Id)) return p; }
+            return nullptr;
+        }
+        // A blend space state's weights now, in words: ", blend Walk_Forward 0.50 Walk_Left 0.50" (empty: not a blend space)
+        std::string BlendWords(std::uint32_t Id) noexcept
+        {
+            auto* pD = Desc(); const int i = pD ? pD->FindState(Id) : -1;
+            if (i < 0 || pD->m_States[std::size_t(i)].m_Pose != ld::pose_kind::blend_space) return {};
+            const auto& S = pD->m_States[std::size_t(i)]; const auto B = BlendNow(S); std::string W = ", blend";
+            for (std::size_t k = 0; k < S.m_Points.size() && k < B.m_W.size(); ++k) if (B.m_W[k] >= 1e-3f) W += std::format(" {} {:.2f}", ClipName(S.m_Points[k].m_Clip), B.m_W[k]);
+            return W;
+        }
 
         //------------------------------------------------------------------------------------
         // Conditions: the table
@@ -675,22 +798,32 @@ namespace xlocomotion_editor
 
         void AddState(int At, const ld::state* pCopy) noexcept
         {
+            const std::uint32_t Level = m_Level;
             Edit(pCopy ? "Duplicate state" : "Add state", [&](ld::descriptor& D)
             {
-                ld::state S = pCopy ? *pCopy : ld::state{}; S.m_Id = D.m_NextId++; S.m_Name = pCopy ? S.m_Name + " copy" : std::format("State {}", S.m_Id);
+                ld::state S = pCopy ? *pCopy : ld::state{}; S.m_Id = D.m_NextId++; S.m_Name = pCopy ? S.m_Name + " copy" : std::format("State {}", S.m_Id); S.m_Parent = Level;
+                if (pCopy) { S.m_SubInitial = S.m_SubFallback = 0; if (S.m_Pose == ld::pose_kind::sub_states) S.m_Pose = ld::pose_kind::clip; }    // ponytail: a duplicate copies the state, not the states inside it
                 D.m_States.insert(D.m_States.begin() + std::clamp(At, 0, int(D.m_States.size())), S);
             });
             m_Sel = { std::clamp(At, 0, int(Desc()->m_States.size()) - 1) };
         }
+        // At the bottom of the table shown (the lowest priority)
+        int LevelEnd() noexcept { const auto R = LevelRows(); auto* pD = Desc(); return R.empty() ? (pD ? int(pD->m_States.size()) : 0) : R.back() + 1; }
         void DeleteState(int Row) noexcept
         {
             Edit("Delete state", [&](ld::descriptor& D)
             {
-                const std::uint32_t Id = D.m_States[Row].m_Id; D.m_States.erase(D.m_States.begin() + Row);
-                for (auto& S : D.m_States) std::erase(S.m_BreakLock, Id);
-                if (D.m_Initial == Id) D.m_Initial = 0; if (D.m_Fallback == Id) D.m_Fallback = 0;
+                std::vector<std::uint32_t> Gone{ D.m_States[Row].m_Id };          // it and every state inside it
+                for (std::size_t k = 0; k < Gone.size(); ++k) for (auto& S : D.m_States) if (S.m_Parent == Gone[k]) Gone.push_back(S.m_Id);
+                std::erase_if(D.m_States, [&](auto& S) { return std::find(Gone.begin(), Gone.end(), S.m_Id) != Gone.end(); });
+                for (auto Id : Gone)
+                {
+                    for (auto& S : D.m_States) { std::erase(S.m_BreakLock, Id); if (S.m_SubInitial == Id) S.m_SubInitial = 0; if (S.m_SubFallback == Id) S.m_SubFallback = 0; std::erase_if(S.m_BlendFrom, [&](auto& E) { return E.m_From == Id; }); }
+                    if (D.m_Initial == Id) D.m_Initial = 0; if (D.m_Fallback == Id) D.m_Fallback = 0;
+                }
             });
-            m_Sel = { std::max(0, Row - 1) };
+            const auto R = LevelRows(); int Sel = -1; for (int i : R) if (i < Row) Sel = i;
+            m_Sel = { Sel >= 0 ? Sel : R.empty() ? -1 : R.front() };
         }
         void MoveState(int From, int To) noexcept
         {
@@ -706,33 +839,56 @@ namespace xlocomotion_editor
         }
         void DeleteInput(int i) noexcept
         {
-            Edit("Delete input", [&](ld::descriptor& D) { const auto Id = D.m_Inputs[i].m_Id; D.m_Inputs.erase(D.m_Inputs.begin() + i); std::erase(D.m_Columns, Id); for (auto& S : D.m_States) std::erase_if(S.m_Conditions, [&](auto& C) { return C.m_Input == Id; }); });
+            Edit("Delete input", [&](ld::descriptor& D) { const auto Id = D.m_Inputs[i].m_Id; D.m_Inputs.erase(D.m_Inputs.begin() + i); std::erase(D.m_Columns, Id);
+                for (auto& S : D.m_States) { std::erase(S.m_SubColumns, Id); std::erase_if(S.m_Conditions, [&](auto& C) { return C.m_Input == Id; }); if (S.m_AxisX == Id) S.m_AxisX = 0; if (S.m_AxisY == Id) S.m_AxisY = 0; } });
             m_Sel.m_Input = -1; m_Sel.m_bHeader = false;
         }
-        // An existing input becomes a column at At / a column leaves the table (its conditions go with it: no hidden rules)
-        void ShowColumn(std::uint32_t Id, int At) noexcept { Edit("Add column", [&](ld::descriptor& D) { D.m_Columns.insert(D.m_Columns.begin() + std::clamp(At, 0, int(D.m_Columns.size())), Id); }); }
+        // An existing input becomes a column of the table shown at At / a column leaves it (its conditions in this table go with it: no hidden rules)
+        void ShowColumn(std::uint32_t Id, int At) noexcept { Edit("Add column", [&](ld::descriptor& D) { auto& C = ColumnIds(D); C.insert(C.begin() + std::clamp(At, 0, int(C.size())), Id); }); }
         void HideColumn(std::uint32_t Id) noexcept
         {
-            Edit("Remove column", [&](ld::descriptor& D) { std::erase(D.m_Columns, Id); for (auto& S : D.m_States) std::erase_if(S.m_Conditions, [&](auto& C) { return C.m_Input == Id; }); });
+            const std::uint32_t Level = m_Level;
+            Edit("Remove column", [&](ld::descriptor& D) { std::erase(ColumnIds(D), Id); for (auto& S : D.m_States) if (S.m_Parent == Level) std::erase_if(S.m_Conditions, [&](auto& C) { return C.m_Input == Id; }); });
             m_Sel.m_Input = -1; m_Sel.m_bHeader = false;
         }
+        bool InTable(std::uint32_t InputId) noexcept { auto* pD = Desc(); if (!pD) return false; const auto& C = ColumnIds(*pD); return std::find(C.begin(), C.end(), InputId) != C.end(); }
         // The menu that adds a column at At: an input not shown yet, or a new one
         void AddColumnMenu(int At) noexcept
         {
             auto* pD = Desc(); if (!pD) return;
             for (auto& In : pD->m_Inputs)
-                if (std::find(pD->m_Columns.begin(), pD->m_Columns.end(), In.m_Id) == pD->m_Columns.end())
+                if (!InTable(In.m_Id))
                     if (ImGui::MenuItem(In.m_Name.c_str())) { ShowColumn(In.m_Id, At); return; }
-            if (pD->m_Columns.size() >= pD->m_Inputs.size()) ImGui::TextDisabled("Every input is in the table: add new ones in Input Watch");
+            if (ColumnIds(*pD).size() >= pD->m_Inputs.size()) ImGui::TextDisabled("Every input is in the table: add new ones in Input Watch");
         }
-        // The columns: input indices of m_Columns (an id without its input is skipped)
-        std::vector<int> Columns() const noexcept
+        // The columns of the table shown: input indices (an id without its input is skipped)
+        std::vector<int> Columns() noexcept
         {
-            std::vector<int> V; auto* pD = const_cast<session*>(this)->Desc(); if (!pD) return V;
-            for (auto Id : pD->m_Columns) if (const int i = pD->FindInput(Id); i >= 0) V.push_back(i);
+            std::vector<int> V; auto* pD = Desc(); if (!pD) return V;
+            for (auto Id : ColumnIds(*pD)) if (const int i = pD->FindInput(Id); i >= 0) V.push_back(i);
             return V;
         }
 
+        // The breadcrumb over the table: where the table shown is (the top table > a sub-state > ...); click to go up
+        void RenderBreadcrumb() noexcept
+        {
+            auto* pD = Desc(); if (!pD) return;
+            const auto Chain = LevelChain(); const auto Path = m_Play != play::stopped ? ShownPath() : std::vector<std::uint32_t>{};
+            if (Chain.empty()) { ImGui::TextDisabled("Top table"); if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Sub-states", "A state whose Pose is Sub-states has its own table: double-click its row to open it here" }); return; }
+            if (ImGui::SmallButton("Top")) { OpenLevel(0); return; }
+            for (std::size_t k = 0; k < Chain.size(); ++k)
+            {
+                ImGui::SameLine(0, 4); ImGui::TextDisabled(">"); ImGui::SameLine(0, 4);
+                const bool bLive = std::find(Path.begin(), Path.end(), Chain[k]) != Path.end();
+                if (bLive) ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(120, 220, 140, 255));
+                ImGui::PushID(int(k));
+                const bool bClick = k + 1 < Chain.size() ? ImGui::SmallButton(StateName(Chain[k]).c_str()) : (ImGui::TextUnformatted(StateName(Chain[k]).c_str()), false);
+                ImGui::PopID();
+                if (bLive) ImGui::PopStyleColor();
+                if (bClick) { OpenLevel(Chain[k]); return; }
+            }
+            ImGui::SameLine(); ImGui::TextDisabled("(its states: entering %s enters its start state)", StateName(Chain.back()).c_str());
+        }
 
         void RenderConditions() noexcept
         {
@@ -741,9 +897,17 @@ namespace xlocomotion_editor
             const st::snapshot Snap = ShownSnapshot();
             const st::decision_trace* pT = m_Play != play::stopped ? Shown() : nullptr;
             // the winner: the run's active state; stopped, the top row whose conditions all hold
+            RenderBreadcrumb();
+            const auto LRows = LevelRows();
+            // the winner: the run's state in this table (on the active path); stopped, the top row whose conditions all hold
             int Winner = -1;
-            if (pT) Winner = pD->FindState(pT->m_After);
-            else for (int i = 0; i < int(m_Table.m_States.size()) && Winner < 0; ++i) { bool b = true; for (auto& C : m_Table.m_States[i].m_When) b &= C.m_Input < int(Snap.m_Values.size()) && st::CellHolds(C, Snap); if (b) Winner = i; }
+            if (m_Play != play::stopped) { for (auto Id : ShownPath()) for (int i : LRows) if (pD->m_States[std::size_t(i)].m_Id == Id) Winner = i; }
+            else for (int i : LRows)
+            {
+                if (Winner >= 0) break;
+                bool b = true; for (auto& C : pD->m_States[std::size_t(i)].m_Conditions) if (const int ii = pD->FindInput(C.m_Input); ii >= 0 && ii < int(Snap.m_Values.size())) b &= st::CellHolds({ ii, C.m_Op, C.m_A, C.m_B }, Snap);
+                if (b) Winner = i;
+            }
 
             const auto Cols = Columns(); const int nIn = int(Cols.size());
             if (!ImGui::BeginTable("##conds", 3 + nIn, ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit)) return;
@@ -789,10 +953,13 @@ namespace xlocomotion_editor
             if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Add column", "Test another input of the Input Watch here (new inputs are made in the Input Watch)" });
             if (ImGui::BeginPopup("##addcol")) { AddColumnMenu(nIn); ImGui::EndPopup(); }
 
-            for (int i = 0; i < int(pD->m_States.size()); ++i)
+            const std::uint32_t LevelStart = LevelInitial(*pD, m_Level); const std::uint32_t LevelFallback = FallbackRef(*pD);
+            const auto LivePath = m_Play != play::stopped ? ShownPath() : std::vector<std::uint32_t>{};
+            for (int kRow = 0; kRow < int(LRows.size()); ++kRow)
             {
+                const int i = LRows[std::size_t(kRow)];
                 auto& S = pD->m_States[i];
-                const st::row_trace* pR = pT && i < int(pT->m_Rows.size()) && pT->m_Rows[i].m_State == S.m_Id ? &pT->m_Rows[i] : nullptr;
+                const st::row_trace* pR = pT && kRow < int(pT->m_Rows.size()) && pT->m_Rows[kRow].m_State == S.m_Id ? &pT->m_Rows[kRow] : nullptr;
                 ImGui::TableNextRow(0, ImGui::GetFrameHeight()); ImGui::PushID(int(S.m_Id));
                 if (i == Winner) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, green_v);
                 ImVec2 Min, Max;
@@ -809,10 +976,20 @@ namespace xlocomotion_editor
                 const bool bBlocked = pR && pR->m_Status == st::row_status::blocked;
                 if (bBlocked) ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(240, 180, 60, 255));
                 const bool bRowSel = m_Sel.m_Row == i && m_Sel.m_Input < 0 && !m_Sel.m_bExit;
-                std::string Label = S.m_Name; if (pD->m_Initial == S.m_Id || (!pD->m_Initial && i == 0)) Label += "  (start)";
+                std::string Label = S.m_Name; if (LevelStart == S.m_Id) Label += "  (start)";
+                const bool bSub = S.m_Pose == ld::pose_kind::sub_states;
+                if (bSub)       // a sub-state: what is inside, and while running which of its states is active
+                {
+                    const auto Kids = pD->Rows(S.m_Id); std::uint32_t Now = 0;
+                    for (std::size_t k = 0; k + 1 < LivePath.size(); ++k) if (LivePath[k] == S.m_Id) Now = LivePath[k + 1];
+                    Label += Now ? "  > " + StateName(Now) : std::format("  > {} states", Kids.size());
+                }
+                else if (S.m_Pose == ld::pose_kind::blend_space) Label += "  (blend)";
                 if (i == Winner && pR && pR->m_Status == st::row_status::failed)       // active though its own cells fail: say why
                     Label += pT->m_bExitOpen || S.m_Exit == st::exit_kind::immediate ? "  (nothing matches: fallback)" : "  (held until its exit)";
-                if (ImGui::Selectable(Label.c_str(), m_Sel.m_Row == i, 0, ImVec2(0, ImGui::GetFrameHeight()))) SelectCell({ i });
+                if (ImGui::Selectable(Label.c_str(), m_Sel.m_Row == i, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(0, ImGui::GetFrameHeight()))) SelectCell({ i });
+                if (bSub && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { const auto Id = S.m_Id; ImGui::PopStyleColor(bBlocked ? 1 : 0); ImGui::PopID(); ImGui::EndTable(); OpenLevel(Id); return; }
+                if (bSub && ImGui::IsItemHovered() && !bBlocked) xeditor::hint::Draw({ "Sub-states", std::format("{} has its own table of states. Double-click to open it (the breadcrumb above brings you back)", S.m_Name) });
                 if (bBlocked) { ImGui::PopStyleColor(); if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Waiting", pT->m_Reason == st::reason::wait_blend ? std::format("All its conditions hold; it waits for the switch into {} to finish blending (When Interrupting: Wait)", StateName(pT->m_Before)) : std::format("All its conditions hold, but {} has not reached its exit yet ({})", StateName(pT->m_Before), ExitText(pD->m_States[std::max(0, pD->FindState(pT->m_Before))])) }); }
                 if (bRowSel) ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), blue_v, 2.0f, ImDrawFlags_None, 2.0f);
                 if (ImGui::BeginDragDropSource()) { ImGui::SetDragDropPayload("LOCO_ROW", &i, sizeof(int)); ImGui::TextUnformatted(S.m_Name.c_str()); ImGui::EndDragDropSource(); }
@@ -826,8 +1003,16 @@ namespace xlocomotion_editor
                     else if (ImGui::MenuItem("Duplicate")) { const auto Copy = S; AddState(i + 1, &Copy); bDone = true; }
                     else if (ImGui::MenuItem("Delete")) { DeleteState(i); bDone = true; }
                     ImGui::Separator();
-                    if (!bDone && ImGui::MenuItem("Start here", nullptr, pD->m_Initial == S.m_Id)) { const auto Id = S.m_Id; Edit("Start state", [&](ld::descriptor& D) { D.m_Initial = Id; }); bDone = true; }
-                    if (!bDone && ImGui::MenuItem("Use when nothing matches", nullptr, pD->m_Fallback == S.m_Id)) { const auto Id = S.m_Id; Edit("Fallback state", [&](ld::descriptor& D) { D.m_Fallback = D.m_Fallback == Id ? 0 : Id; }); bDone = true; }
+                    if (!bDone && ImGui::MenuItem("Start here", nullptr, LevelStart == S.m_Id)) { const auto Id = S.m_Id; Edit("Start state", [&](ld::descriptor& D) { InitialRef(D) = Id; }); bDone = true; }
+                    if (!bDone && ImGui::MenuItem("Use when nothing matches", nullptr, LevelFallback == S.m_Id)) { const auto Id = S.m_Id; Edit("Fallback state", [&](ld::descriptor& D) { auto& F = FallbackRef(D); F = F == Id ? 0 : Id; }); bDone = true; }
+                    if (!bDone && bSub && ImGui::MenuItem("Open its states")) { const auto Id = S.m_Id; ImGui::EndPopup(); ImGui::PopID(); ImGui::EndTable(); OpenLevel(Id); return; }
+                    if (!bDone && !bSub && ImGui::MenuItem("Make it a sub-state")) { const int Row = i; Edit("Make sub-states", [&](ld::descriptor& D)
+                    {
+                        auto& P = D.m_States[Row]; ld::state C; C.m_Id = D.m_NextId++; C.m_Name = P.m_Name + " 1"; C.m_Parent = P.m_Id;
+                        C.m_Pose = P.m_Pose; C.m_Clip = P.m_Clip; C.m_bLoop = P.m_bLoop; C.m_Points = P.m_Points; C.m_AxisX = P.m_AxisX; C.m_AxisY = P.m_AxisY;
+                        P.m_Pose = ld::pose_kind::sub_states; D.m_States.insert(D.m_States.begin() + Row + 1, C);
+                    }); bDone = true; }
+                    if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Make it a sub-state", "It gets its own table of states (open it with a double-click); what it played moves into its first state" });
                     ImGui::EndPopup();
                     if (bDone) { ImGui::PopID(); break; }
                 }
@@ -855,7 +1040,7 @@ namespace xlocomotion_editor
             }
             // the last row adds a state
             ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0);
-            if (ImGui::SmallButton("+ State")) AddState(int(pD->m_States.size()), nullptr);
+            if (ImGui::SmallButton("+ State")) AddState(LevelEnd(), nullptr);
             if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Add state", "A new state at the bottom (the lowest priority); drag its name to move it up" });
             ImGui::EndTable();
             if (pT && pT->m_Reason == st::reason::hold_no_match) ImGui::TextColored({ 1, 0.6f, 0.3f, 1 }, "No state's conditions hold: %s holds (right-click a state: Use when nothing matches).", StateName(pT->m_After).c_str());
@@ -881,14 +1066,14 @@ namespace xlocomotion_editor
                 if (ImGui::Checkbox("##ov", &bOv)) { m_Override[i] = bOv; if (bOv) m_OverrideValue[i] = In.m_Default; }
                 if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Override", "On: you set the value (this preview only, never saved). Off: the value the input's script returns" });
                 ImGui::TableSetColumnIndex(1);
-                const bool bInTable = std::find(pD->m_Columns.begin(), pD->m_Columns.end(), In.m_Id) != pD->m_Columns.end();
+                const bool bInTable = InTable(In.m_Id);
                 if (!bInTable) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
                 if (ImGui::Selectable(In.m_Name.c_str(), m_Sel.m_bHeader && m_Sel.m_Input == i)) { m_Sel.m_Input = i; m_Sel.m_bHeader = true; m_Sel.m_bExit = false; }
                 if (!bInTable) { ImGui::PopStyleColor(); if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Not in the table", "No state tests it yet. Right-click: Add to the table" }); }
                 if (ImGui::BeginPopupContextItem("##in"))
                 {
                     bool bDone = false; const auto Id = In.m_Id;
-                    if (!bInTable && ImGui::MenuItem("Add to the table")) { ShowColumn(Id, int(pD->m_Columns.size())); bDone = true; }
+                    if (!bInTable && ImGui::MenuItem("Add to the table")) { ShowColumn(Id, int(ColumnIds(*pD).size())); bDone = true; }
                     if (bInTable && ImGui::MenuItem("Remove from the table")) { HideColumn(Id); bDone = true; }
                     if (!bDone && ImGui::MenuItem("Delete input")) { DeleteInput(i); bDone = true; }
                     ImGui::EndPopup();
@@ -958,7 +1143,7 @@ namespace xlocomotion_editor
             if (!ImGui::BeginCombo("##interrupt", Names.empty() ? "(none)" : Names.c_str())) return;
             for (auto& O : pD->m_States)
             {
-                if (O.m_Id == S.m_Id) continue;
+                if (O.m_Id == S.m_Id || O.m_Parent != S.m_Parent) continue;     // (its own table's rows: a lock is broken per level)
                 bool b = std::find(S.m_BreakLock.begin(), S.m_BreakLock.end(), O.m_Id) != S.m_BreakLock.end();
                 if (ImGui::Checkbox(O.m_Name.c_str(), &b))
                 {
@@ -968,6 +1153,133 @@ namespace xlocomotion_editor
                 }
             }
             ImGui::EndCombo();
+        }
+
+        // The SubStates property's value: what is inside and the way in
+        void SubStatesField() noexcept
+        {
+            auto* pD = Desc(); if (!pD || m_Sel.m_Row < 0 || m_Sel.m_Row >= int(pD->m_States.size())) return;
+            const auto& S = pD->m_States[std::size_t(m_Sel.m_Row)]; const auto Kids = pD->Rows(S.m_Id); const auto Id = S.m_Id;
+            if (ImGui::Button(std::format("Open its table ({} states)", Kids.size()).c_str(), ImVec2(-1, 0))) { OpenLevel(Id); return; }
+            if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Open", "The Conditions panel shows its states (as double-clicking its row does); the breadcrumb brings you back" });
+            std::string Names; for (int i : Kids) Names += (Names.empty() ? "" : ", ") + pD->m_States[std::size_t(i)].m_Name;
+            if (!Kids.empty()) ImGui::TextWrapped("Starts in %s. Inside: %s", StateName(LevelInitial(*pD, Id)).c_str(), Names.c_str());
+            else ImGui::TextDisabled("Empty: open it and add its first state");
+        }
+
+        // The BlendSpace property's value: its axes (two inputs), the canvas with its clips at their points and the preview's sample (drag a
+        // point to move it, drag anywhere else to move the sample: it overrides the axes' inputs in Input Watch), right-click to add / delete
+        void BlendSpaceField() noexcept
+        {
+            auto* pD = Desc(); if (!pD || m_Sel.m_Row < 0 || m_Sel.m_Row >= int(pD->m_States.size())) return;
+            const int Row = m_Sel.m_Row; const auto& S = pD->m_States[std::size_t(Row)]; bool bEdited = false;
+            const auto Axis = [&](const char* pId, std::uint32_t Cur, bool bY)
+            {
+                if (bEdited) return;
+                const int i = pD->FindInput(Cur);
+                ImGui::SetNextItemWidth(std::max(60.0f, ImGui::GetContentRegionAvail().x * (bY ? 1.0f : 0.5f) - 18));
+                if (!ImGui::BeginCombo(pId, i >= 0 ? pD->m_Inputs[std::size_t(i)].m_Name.c_str() : bY ? "(none: a line)" : "(pick an input)")) return;
+                const auto Set = [&](std::uint32_t Id) { bEdited = true; Edit("Blend axis", [&](ld::descriptor& D) { (bY ? D.m_States[std::size_t(Row)].m_AxisY : D.m_States[std::size_t(Row)].m_AxisX) = Id; }); };
+                if (bY && ImGui::Selectable("(none: a line)", !Cur)) Set(0);
+                else for (auto& In : pD->m_Inputs) if (!IsBool(In.m_Type) && ImGui::Selectable(In.m_Name.c_str(), In.m_Id == Cur)) { Set(In.m_Id); break; }
+                ImGui::EndCombo();
+            };
+            ImGui::TextDisabled("X"); ImGui::SameLine(0, 4); Axis("##ax", S.m_AxisX, false); ImGui::SameLine(0, 8); ImGui::TextDisabled("Y"); ImGui::SameLine(0, 4); Axis("##ay", S.m_AxisY, true);
+            if (bEdited) return;
+            const bool b2D = S.m_AxisY != 0; const int ix = pD->FindInput(S.m_AxisX), iy = pD->FindInput(S.m_AxisY);
+            const auto B = BlendNow(S);
+            const auto V = m_Play != play::stopped && !m_Snaps.empty() ? m_Snaps.back().m_Values : InputValues();
+            const float sx = ix >= 0 && ix < int(V.size()) ? V[std::size_t(ix)] : 0.0f, sy = b2D && iy >= 0 && iy < int(V.size()) ? V[std::size_t(iy)] : 0.0f;
+            // the canvas: the points' range (and the sample's), padded; Y up
+            float x0 = -1, x1 = 1, y0 = -1, y1 = 1;
+            if (!S.m_Points.empty()) { x0 = x1 = S.m_Points[0].m_X; y0 = y1 = S.m_Points[0].m_Y; for (auto& P : S.m_Points) { x0 = std::min(x0, P.m_X); x1 = std::max(x1, P.m_X); y0 = std::min(y0, P.m_Y); y1 = std::max(y1, P.m_Y); } }
+            if (x1 - x0 < 1e-3f) { x0 -= 1; x1 += 1; } if (y1 - y0 < 1e-3f) { y0 -= 1; y1 += 1; }
+            { const float px = (x1 - x0) * 0.15f, py = (y1 - y0) * 0.15f; x0 -= px; x1 += px; y0 -= py; y1 += py; }
+            const float W = std::max(140.0f, ImGui::GetContentRegionAvail().x), H = b2D ? std::min(W * 0.85f, 300.0f) : 64.0f;
+            const ImVec2 P0 = ImGui::GetCursorScreenPos(), P1(P0.x + W, P0.y + H);
+            const auto ToS = [&](float x, float y) { return ImVec2(P0.x + (x - x0) / (x1 - x0) * W, b2D ? P1.y - (y - y0) / (y1 - y0) * H : P0.y + H * 0.5f); };
+            const auto FromS = [&](ImVec2 p) { return std::pair<float, float>{ x0 + (p.x - P0.x) / W * (x1 - x0), b2D ? y0 + (P1.y - p.y) / H * (y1 - y0) : 0.0f }; };
+            ImGui::InvisibleButton("##space", ImVec2(W, H), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+            const bool bHover = ImGui::IsItemHovered(), bActive = ImGui::IsItemActive();
+            auto* DL = ImGui::GetWindowDrawList();
+            DL->AddRectFilled(P0, P1, IM_COL32(32, 34, 38, 255), 3);
+            for (float g = std::ceil(x0); g <= x1; g += 1) DL->AddLine(ToS(g, y0), b2D ? ToS(g, y1) : ImVec2(ToS(g, 0).x, P0.y), g == 0 ? IM_COL32(90, 90, 100, 255) : IM_COL32(55, 57, 62, 255));
+            if (b2D) for (float g = std::ceil(y0); g <= y1; g += 1) DL->AddLine(ToS(x0, g), ToS(x1, g), g == 0 ? IM_COL32(90, 90, 100, 255) : IM_COL32(55, 57, 62, 255));
+            if (ix >= 0) DL->AddText(ImVec2(P1.x - ImGui::CalcTextSize(pD->m_Inputs[std::size_t(ix)].m_Name.c_str()).x - 4, P1.y - ImGui::GetTextLineHeight() - 2), IM_COL32(150, 150, 160, 255), pD->m_Inputs[std::size_t(ix)].m_Name.c_str());
+            if (b2D && iy >= 0) DL->AddText(ImVec2(P0.x + 4, P0.y + 2), IM_COL32(150, 150, 160, 255), pD->m_Inputs[std::size_t(iy)].m_Name.c_str());
+            // which point is under the mouse
+            const ImVec2 M = ImGui::GetMousePos(); int Hot = -1; float HotD = 81;
+            for (int k = 0; k < int(S.m_Points.size()); ++k) { const auto q = ToS(S.m_Points[std::size_t(k)].m_X, S.m_Points[std::size_t(k)].m_Y); const float d = (q.x - M.x) * (q.x - M.x) + (q.y - M.y) * (q.y - M.y); if (d < HotD) { HotD = d; Hot = k; } }
+            if (bHover && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            {
+                if (Hot >= 0) { m_PointSel = m_PointDrag = Hot; m_DragX = S.m_Points[std::size_t(Hot)].m_X; m_DragY = S.m_Points[std::size_t(Hot)].m_Y; }
+                else m_bSampleDrag = ix >= 0;
+            }
+            if (bActive && m_PointDrag >= 0 && m_PointDrag < int(S.m_Points.size())) { auto [x, y] = FromS(M); const float Snap = ImGui::GetIO().KeyAlt ? 0.0f : 0.05f; if (Snap > 0) { x = std::round(x / Snap) * Snap; y = std::round(y / Snap) * Snap; } m_DragX = x; m_DragY = b2D ? y : 0; }
+            if (bActive && m_bSampleDrag)       // the sample drives the preview: the axes' inputs overridden (Input Watch shows it)
+            {
+                SyncInputs(); const auto [x, y] = FromS(M);
+                if (ix >= 0) { m_Override[std::size_t(ix)] = 1; m_OverrideValue[std::size_t(ix)] = x; }
+                if (b2D && iy >= 0) { m_Override[std::size_t(iy)] = 1; m_OverrideValue[std::size_t(iy)] = y; }
+            }
+            if (!bActive && m_PointDrag >= 0)
+            {
+                const int k = m_PointDrag; m_PointDrag = -1; const float x = m_DragX, y = m_DragY;
+                if (k < int(S.m_Points.size()) && (x != S.m_Points[std::size_t(k)].m_X || y != S.m_Points[std::size_t(k)].m_Y)) { Edit("Move blend point", [&](ld::descriptor& D) { auto& P = D.m_States[std::size_t(Row)].m_Points[std::size_t(k)]; P.m_X = x; P.m_Y = y; }); return; }
+            }
+            if (!bActive) m_bSampleDrag = false;
+            // the points: bigger and greener with their weight now; the selected one outlined blue
+            for (int k = 0; k < int(S.m_Points.size()); ++k)
+            {
+                const auto& P = S.m_Points[std::size_t(k)]; const bool bDrag = k == m_PointDrag;
+                const auto q = ToS(bDrag ? m_DragX : P.m_X, bDrag ? m_DragY : P.m_Y); const float w = k < int(B.m_W.size()) ? B.m_W[std::size_t(k)] : 0.0f;
+                const bool bBroken = k < int(B.m_Clip.size()) && B.m_Clip[std::size_t(k)] < 0;
+                DL->AddCircleFilled(q, 4 + 7 * w, bBroken ? IM_COL32(170, 60, 55, 255) : IM_COL32(int(110 - 60 * w), int(110 + 110 * w), int(120 - 50 * w), 255));
+                if (k == m_PointSel) DL->AddCircle(q, 7 + 7 * w, blue_v, 0, 2);
+                else if (k == Hot && bHover) DL->AddCircle(q, 7 + 7 * w, blue_faded_v, 0, 2);
+                const auto Name = ClipName(P.m_Clip); const std::string L = (Name.empty() ? std::string("(no clip)") : Name) + (w > 0.005f ? std::format(" {:.0f}%", w * 100) : std::string{});
+                DL->AddText(ImVec2(q.x + 8, q.y - ImGui::GetTextLineHeight() * 0.5f), w > 0.005f ? IM_COL32(230, 230, 230, 255) : IM_COL32(140, 140, 150, 255), L.c_str());
+            }
+            if (ix >= 0) { const auto q = ToS(std::clamp(sx, x0, x1), std::clamp(sy, y0, y1)); DL->AddCircle(q, 6, IM_COL32(255, 255, 255, 255), 0, 2); DL->AddLine(ImVec2(q.x - 9, q.y), ImVec2(q.x + 9, q.y), IM_COL32(255, 255, 255, 200)); DL->AddLine(ImVec2(q.x, q.y - 9), ImVec2(q.x, q.y + 9), IM_COL32(255, 255, 255, 200)); }
+            if (bHover && !bActive) xeditor::hint::Draw({ "Blend space", Hot >= 0 ? std::format("{} at ({:g}, {:g}). Drag to move it (Alt: no snap); right-click to delete", ClipName(S.m_Points[std::size_t(Hot)].m_Clip), S.m_Points[std::size_t(Hot)].m_X, S.m_Points[std::size_t(Hot)].m_Y)
+                                                                                        : std::string("Drag to move the white sample: the preview plays the blend there (its inputs are overridden in Input Watch). Right-click to add a clip here") });
+            // right-click: add a clip at the mouse / delete the point
+            static float s_AddX = 0, s_AddY = 0; static int s_Del = -1;
+            if (bHover && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) { const auto [x, y] = FromS(M); s_AddX = std::round(x / 0.05f) * 0.05f; s_AddY = std::round(y / 0.05f) * 0.05f; s_Del = Hot; ImGui::OpenPopup("##spacectx"); }
+            if (ImGui::BeginPopup("##spacectx"))
+            {
+                if (s_Del >= 0 && ImGui::MenuItem("Delete point")) { const int k = s_Del; Edit("Delete blend point", [&](ld::descriptor& D) { auto& Pts = D.m_States[std::size_t(Row)].m_Points; if (k < int(Pts.size())) Pts.erase(Pts.begin() + k); }); m_PointSel = -1; ImGui::EndPopup(); return; }
+                bool bAdded = false;
+                if (ImGui::BeginMenu(std::format("Add a clip at ({:g}, {:g})", s_AddX, b2D ? s_AddY : 0.0f).c_str()))
+                {
+                    for (auto& E : Clips()) if (ImGui::MenuItem(E.m_Name.c_str())) { const auto Id = E.m_Id; const float x = s_AddX, y = b2D ? s_AddY : 0.0f; bAdded = true; Edit("Add blend point", [&](ld::descriptor& D) { D.m_States[std::size_t(Row)].m_Points.push_back({ Id, x, y }); }); m_PointSel = int(Desc()->m_States[std::size_t(Row)].m_Points.size()) - 1; break; }
+                    if (Clips().empty()) ImGui::TextDisabled("No package clips: set the Package in the Descriptor panel");
+                    ImGui::EndMenu();
+                }
+                ImGui::EndPopup();
+                if (bAdded) return;
+            }
+            // the sample in words, and the selected point's own fields
+            std::string Words; for (std::size_t k = 0; k < S.m_Points.size() && k < B.m_W.size(); ++k) if (B.m_W[k] > 0.005f) Words += (Words.empty() ? "" : ", ") + ClipName(S.m_Points[k].m_Clip) + std::format(" {:.0f}%", B.m_W[k] * 100);
+            ImGui::TextWrapped("At (%g%s): %s", sx, b2D ? std::format(", {:g}", sy).c_str() : "", Words.empty() ? (S.m_Points.empty() ? "no clips yet - right-click the space to add one" : "-") : Words.c_str());
+            if (m_PointSel >= 0 && m_PointSel < int(S.m_Points.size()))
+            {
+                const int k = m_PointSel; const auto& P = S.m_Points[std::size_t(k)];
+                ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x * 0.5f));
+                if (ImGui::BeginCombo("##pclip", ClipName(P.m_Clip).empty() ? "(pick a clip)" : ClipName(P.m_Clip).c_str(), ImGuiComboFlags_HeightLarge))
+                {
+                    bool bPicked = false;
+                    for (auto& E : Clips()) if (ImGui::Selectable(E.m_Name.c_str(), E.m_Id == P.m_Clip)) { const auto Id = E.m_Id; bPicked = true; Edit("Blend point clip", [&](ld::descriptor& D) { D.m_States[std::size_t(Row)].m_Points[std::size_t(k)].m_Clip = Id; }); break; }
+                    ImGui::EndCombo();
+                    if (bPicked) return;
+                }
+                static float XY[2] = {}; static std::pair<int, int> Key{ -1, -1 };     // (the values while dragging; the point's otherwise)
+                if (Key != std::pair<int, int>{ Row, k }) { XY[0] = P.m_X; XY[1] = P.m_Y; Key = { Row, k }; }
+                ImGui::SameLine(); ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+                if (b2D) ImGui::DragFloat2("##pxy", XY, 0.01f, 0, 0, "%.2f"); else ImGui::DragFloat("##pxy", XY, 0.01f, 0, 0, "%.2f");
+                if (ImGui::IsItemDeactivatedAfterEdit()) { const float x = XY[0], y = b2D ? XY[1] : 0; Key = { -1, -1 }; Edit("Move blend point", [&](ld::descriptor& D) { auto& Q = D.m_States[std::size_t(Row)].m_Points[std::size_t(k)]; Q.m_X = x; Q.m_Y = y; }); return; }
+                if (!ImGui::IsItemActive()) { XY[0] = P.m_X; XY[1] = P.m_Y; }
+            }
         }
 
         //------------------------------------------------------------------------------------
@@ -1011,8 +1323,8 @@ namespace xlocomotion_editor
             A.m_Step   = [this] { if (m_Play == play::stopped) Start(play::paused); m_Play = play::paused; m_iInspect = -1; Step(); };
             pt::Buttons(m_Play == play::stopped ? pt::state::Stopped : m_Play == play::playing ? pt::state::Playing : pt::state::Paused, A, L);
             ImGui::SameLine();
-            if (m_Play == play::stopped) ImGui::TextDisabled("Stopped: showing %s", Desc() && m_Sel.m_Row < int(Desc()->m_States.size()) ? Desc()->m_States[m_Sel.m_Row].m_Name.c_str() : "-");
-            else ImGui::TextDisabled("%s %.2f s%s", StateName(m_RT.m_Active).c_str(), m_RT.m_TimeInState, m_RT.m_bExitOpen ? "" : " (exit closed)");
+            if (m_Play == play::stopped) ImGui::TextDisabled("Stopped: showing %s", Desc() && m_Sel.m_Row >= 0 && m_Sel.m_Row < int(Desc()->m_States.size()) ? StateName(LeafOf(Desc()->m_States[m_Sel.m_Row].m_Id)).c_str() : "-");
+            else ImGui::TextDisabled("%s %.2f s%s", PathText(PathIds()).c_str(), LeafRT().m_TimeInState, m_RT.ExitOpen(0) ? "" : " (exit closed)");
             m_CameraToolbar.Render(ImGui::GetContentRegionAvail(), m_Preview.m_State, [this] { RenderViewportBody(); }, [](bool, float) {});
         }
 
@@ -1033,22 +1345,39 @@ namespace xlocomotion_editor
             {
                 // which state and when: stopped = the selected state on its own clock; running = the active (or inspected) state's time
                 auto* pD = Desc(); std::uint32_t Shows = 0; double T = 0;
-                if (m_Play == play::stopped) { if (pD && m_Sel.m_Row < int(pD->m_States.size())) Shows = pD->m_States[m_Sel.m_Row].m_Id; T = double(m_ATr.m_Time) / tl::animation_ticks_per_second_v; }      // stopped: still, at the Timeline's playhead
+                if (m_Play == play::stopped) { if (pD && m_Sel.m_Row >= 0 && m_Sel.m_Row < int(pD->m_States.size())) Shows = LeafOf(pD->m_States[m_Sel.m_Row].m_Id); T = double(m_ATr.m_Time) / tl::animation_ticks_per_second_v; }      // stopped: still, at the Timeline's playhead (a sub-state: its start path's leaf)
                 else
                 {
-                    const auto* pT = Shown(); Shows = m_iInspect >= 0 && pT ? pT->m_After : m_RT.m_Active; T = m_RT.m_TimeInState + m_ClipOffset;
-                    if (m_iInspect >= 0 && pT) { T = 0; for (int k = m_iInspect; k >= 0 && m_Trace[k].m_After == Shows; --k) { T += tick_dt_v; if (m_Trace[k].m_Before != Shows) break; } }
+                    Shows = m_RT.Leaf(); T = LeafRT().m_TimeInState + m_ClipOffset;
+                    if (const int t = ShownTick(); m_iInspect >= 0 && t >= 0 && !m_Paths[std::size_t(t)].empty())
+                    { Shows = m_Paths[std::size_t(t)].back(); T = 0; for (int k = t; k >= 0 && !m_Paths[std::size_t(k)].empty() && m_Paths[std::size_t(k)].back() == Shows; --k) T += tick_dt_v; }
                 }
-                auto* pP = Package(); const int c = ClipOf(Shows);
+                auto* pP = Package(); const int si = pD ? pD->FindState(Shows) : -1;
+                const bool bBlend = si >= 0 && pD->m_States[std::size_t(si)].m_Pose == ld::pose_kind::blend_space;
+                const auto BN = bBlend ? BlendNow(pD->m_States[std::size_t(si)]) : blend_now{};
+                const int c = bBlend ? BN.m_Main : ClipOf(Shows);
                 if (pP && c >= 0 && pP->m_nBones == pSkeleton->getBones().size())
                 {
-                    auto& Clip = pP->getClips()[c]; const double Len = Clip.m_FPS > 0 ? double(Clip.m_nFrames) / Clip.m_FPS : 0;
-                    const int si = pD ? pD->FindState(Shows) : -1; const bool bLoop = si < 0 || pD->m_States[si].m_bLoop || m_Play == play::stopped;
-                    const float Time = float(Len > 0 ? (bLoop ? std::fmod(T, Len) : std::min(T, Len)) : 0);
-                    // the state's local pose; a switch while running carries the previous motion on and fades it (inertialization)
+                    auto& Clip = pP->getClips()[c]; const double Len = bBlend ? double(BN.m_Length) : Clip.m_FPS > 0 ? double(Clip.m_nFrames) / Clip.m_FPS : 0;
+                    const bool bLoop = si < 0 || pD->m_States[si].m_bLoop || m_Play == play::stopped || bBlend;
+                    // (a blend space running: its shared phase; else the state's time on its clip / the blend's cycle)
+                    const float Time = bBlend && m_Play != play::stopped && m_iInspect < 0 ? float((m_Phase - std::floor(m_Phase)) * Len) : float(Len > 0 ? (bLoop ? std::fmod(T, Len) : std::min(T, Len)) : 0);
+                    // the state's local pose: a clip at Time; a blend space: every clip with a weight at the same phase, mixed (a running weighted mean)
+                    const auto SampleAt = [&](float t, xanimation::pose& Out)
+                    {
+                        if (!bBlend || Len <= 0) { SampleLocal(*pP, c, t, Out); return; }
+                        float wAcc = 0; thread_local xanimation::pose Pk, Mix;
+                        for (std::size_t k = 0; k < BN.m_Clip.size(); ++k)
+                        {
+                            if (BN.m_Clip[k] < 0 || BN.m_W[k] < 1e-3f) continue;
+                            SampleLocal(*pP, BN.m_Clip[k], float(std::fmod(double(t) / Len, 1.0) * BN.m_Len[k]), Pk);
+                            wAcc += BN.m_W[k]; if (wAcc == BN.m_W[k]) Out = Pk; else { xanimation::Blend(Out, Pk, BN.m_W[k] / wAcc, Mix); Out = Mix; }
+                        }
+                    };
+                    // a switch while running carries the previous motion on and fades it (inertialization)
                     const bool bRunning = m_Play != play::stopped && m_iInspect < 0;
                     const float Dt = float(double(m_Ticks - m_ShownTicks) * tick_dt_v);
-                    SampleLocal(*pP, c, Time, m_NewPose);
+                    SampleAt(Time, m_NewPose);
                     if (!bRunning || m_nShown == 0 || m_Shown[0].count() != m_NewPose.count()) { m_Inert.m_bActive = false; m_XFade.m_bActive = false; m_nShown = 0; }
                     else if (Shows != m_ShownState && Dt > 0)
                     {
@@ -1061,7 +1390,7 @@ namespace xlocomotion_editor
                             m_XFade.m_bActive = true; m_XFade.m_bFrozen = bInterrupting || m_ShownClip < 0; m_XFade.m_Frozen = m_Shown[0];
                             m_XFade.m_Clip = m_ShownClip; m_XFade.m_From = m_ShownTime; m_XFade.m_Elapsed = 0; m_XFade.m_Time = Blend;
                         }
-                        else if (Blend > 0 && m_nShown >= 2) { SampleLocal(*pP, c, std::max(0.0f, Time - Dt), m_NewPrev); SampleLocal(*pP, c, std::max(0.0f, Time - 2 * Dt), m_NewPrev2); m_Inert.Start(m_Shown[0], m_Shown[1], m_NewPrev, m_NewPrev2, Dt, Blend * 0.25f); }     // the new source at the shown poses' instants
+                        else if (Blend > 0 && m_nShown >= 2) { SampleAt(std::max(0.0f, Time - Dt), m_NewPrev); SampleAt(std::max(0.0f, Time - 2 * Dt), m_NewPrev2); m_Inert.Start(m_Shown[0], m_Shown[1], m_NewPrev, m_NewPrev2, Dt, Blend * 0.25f); }     // the new source at the shown poses' instants
                         else m_Inert.m_bActive = false;
                     }
                     if (bRunning && Dt > 0) m_Inert.Apply(m_NewPose, Dt);
@@ -1127,16 +1456,36 @@ namespace xlocomotion_editor
             (void)tl::Draw(m_TL, m_Tr, m_Doc, m_Types, ImVec2(0, H));
             if (const auto* pT = Shown())
             {
-                const int i = m_iInspect < 0 ? int(m_Trace.size()) - 1 : m_iInspect;
-                ImGui::TextWrapped("%s tick %llu: %s -> %s (%s)%s%s%s", m_iInspect < 0 ? "Latest" : "Inspecting", (unsigned long long)pT->m_Tick, StateName(pT->m_Before).c_str(), StateName(pT->m_After).c_str(), st::ReasonName(pT->m_Reason),
+                const int i = ShownTick();
+                ImGui::TextWrapped("%s tick %llu: %s -> %s (%s), path %s%s%s%s", m_iInspect < 0 ? "Latest" : "Inspecting", (unsigned long long)pT->m_Tick, StateName(pT->m_Before).c_str(), StateName(pT->m_After).c_str(), st::ReasonName(pT->m_Reason), PathText(ShownPath()).c_str(),
                                    pT->m_Latched ? std::format(", latched: {}", StateName(pT->m_Latched)).c_str() : "", i >= 0 && i < int(m_Fired.size()) && !m_Fired[i].empty() ? ". Events: " : "", i >= 0 && i < int(m_Fired.size()) ? m_Fired[i].c_str() : "");
                 if (m_iInspect >= 0) { ImGui::SameLine(); if (ImGui::SmallButton("Back to live")) m_iInspect = -1; }
             }
         }
     };
 
+    namespace cmd_detail
+    {
+        inline int StateRow(const ld::descriptor& D, const std::string& N) noexcept { for (int k = 0; k < int(D.m_States.size()); ++k) if (D.m_States[std::size_t(k)].m_Name == N) return k; return -1; }
+        inline int InputRow(const ld::descriptor& D, const std::string& N) noexcept { for (int k = 0; k < int(D.m_Inputs.size()); ++k) if (D.m_Inputs[std::size_t(k)].m_Name == N) return k; return -1; }
+        // Split on a separator, trimmed, empty pieces dropped
+        inline std::vector<std::string> Split(const std::string& S, char Sep)
+        {
+            std::vector<std::string> V; std::size_t a = 0;
+            while (a <= S.size())
+            {
+                std::size_t b = S.find(Sep, a); if (b == std::string::npos) b = S.size();
+                auto P = S.substr(a, b - a); P.erase(0, P.find_first_not_of(" \t")); P.erase(P.find_last_not_of(" \t") + 1);
+                if (!P.empty()) V.push_back(P);
+                a = b + 1;
+            }
+            return V;
+        }
+    }
+
     inline std::string run_cmd::Query() noexcept
     {
+        using namespace cmd_detail;
         using xeditor::cmd_util::GetArg;
         auto* pD = m_S.Desc(); if (!pD) return "nothing loaded";
         m_S.SyncInputs();
@@ -1158,9 +1507,18 @@ namespace xlocomotion_editor
             if (m_S.m_Play == session::play::stopped) m_S.Start(session::play::paused);
             m_S.m_Play = session::play::paused; m_S.m_iInspect = -1;
             for (int k = 0; k < n; ++k) m_S.Step();
-            return std::format("tick {}: {} ({:.2f} s, exit {}{}{}{})", m_S.m_Trace.size(), m_S.StateName(m_S.m_RT.m_Active), m_S.m_RT.m_TimeInState, m_S.m_RT.m_bExitOpen ? "open" : "closed", m_S.m_RT.m_BlendLeft > 0 ? std::format(", switch blend {:.2f} s left", m_S.m_RT.m_BlendLeft) : std::string{}, m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : m_S.m_XFade.m_bActive ? std::format(", crossfading {:.2f} of {:.2f} s", m_S.m_XFade.m_Elapsed, m_S.m_XFade.m_Time) : std::string{}, m_S.m_bInStep ? std::format(", clip from {:.2f} s (in step)", m_S.m_ClipOffset) : m_S.m_MatchError >= 0 ? std::format(", clip from {:.2f} s (pose matched, {:.1f} cm off)", m_S.m_ClipOffset, m_S.m_MatchError * 100) : std::string{});
+            const auto& L = m_S.LeafRT();
+            return std::format("tick {}: {} ({:.2f} s, exit {}{}{}{}{})", m_S.m_Trace.size(), m_S.PathText(m_S.PathIds()), L.m_TimeInState, m_S.m_RT.ExitOpen(0) ? "open" : "closed", m_S.BlendWords(m_S.m_RT.Leaf()), L.m_BlendLeft > 0 ? std::format(", switch blend {:.2f} s left", L.m_BlendLeft) : std::string{}, m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : m_S.m_XFade.m_bActive ? std::format(", crossfading {:.2f} of {:.2f} s", m_S.m_XFade.m_Elapsed, m_S.m_XFade.m_Time) : std::string{}, m_S.m_bInStep ? std::format(", clip from {:.2f} s (in step)", m_S.m_ClipOffset) : m_S.m_MatchError >= 0 ? std::format(", clip from {:.2f} s (pose matched, {:.1f} cm off)", m_S.m_ClipOffset, m_S.m_MatchError * 100) : std::string{});
         }
-        case kind::trace:   return m_S.m_Trace.empty() ? "{}" : st::DecisionTraceJson(m_S.m_Table, m_S.m_Trace.back());
+        case kind::trace:
+        {   // the top table's decision (as before), its path, and every level's decision (each against its own table)
+            if (m_S.m_Trace.empty() || m_S.m_Trace.back().empty()) return "{}";
+            const auto& T = m_S.m_Trace.back();
+            std::string J = st::DecisionTraceJson(m_S.m_Table, T.front()); J.pop_back();
+            J += ",\"path\":\"" + m_S.PathText(m_S.m_Paths.back()) + "\",\"levels\":[";
+            for (std::size_t k = 0; k < T.size(); ++k) { const auto* pT = m_S.TableOf(m_S.m_Table, T[k].m_Before); J += (k ? "," : "") + st::DecisionTraceJson(pT ? *pT : m_S.m_Table, T[k]); }
+            return J + "]}";
+        }
         case kind::rhythm:
         {
             auto* pD = m_S.Desc(); if (!pD) return "no descriptor";
@@ -1214,18 +1572,115 @@ namespace xlocomotion_editor
             return Out;
         }
         case kind::stop:    m_S.Stop(); std::fill(m_S.m_Override.begin(), m_S.m_Override.end(), char(0)); return "stopped";
-        case kind::restart: m_S.Start(session::play::paused); return "restarted: " + m_S.StateName(m_S.m_RT.m_Active);
+        case kind::restart: m_S.Start(session::play::paused); return "restarted: " + m_S.PathText(m_S.PathIds());
         case kind::select:
         {
             std::string C; GetArg(m_Parser, m_hA, A); GetArg(m_Parser, m_hB, B); GetArg(m_Parser, m_hC, C);
-            int r = -1, i = -1;
-            for (int k = 0; k < int(pD->m_States.size()); ++k) if (pD->m_States[k].m_Name == A) r = k;
-            for (int k = 0; k < int(pD->m_Inputs.size()); ++k) if (pD->m_Inputs[k].m_Name == B) i = k;
+            const int r = StateRow(*pD, A), i = InputRow(*pD, B);
             if (!A.empty() && r < 0) return "LocoSelect: no state named " + A;
             if (!B.empty() && i < 0) return "LocoSelect: no input named " + B;
             if (r < 0) { if (i < 0) return "LocoSelect: name a state or an input"; m_S.m_Sel.m_Input = i; m_S.m_Sel.m_bHeader = true; m_S.m_Sel.m_bExit = false; return "selected input " + B; }
+            m_S.OpenLevel(pD->m_States[std::size_t(r)].m_Parent);       // its table is the one shown
             m_S.m_Sel = { r, i, C == "1" && i < 0, false };
             return "selected " + A + (i >= 0 ? ", its condition on " + B : C == "1" ? ", its exit" : "");
+        }
+        case kind::open:
+        {
+            GetArg(m_Parser, m_hA, A);
+            std::uint32_t L = 0;
+            if (A == "..") { const int p = pD->FindState(m_S.m_Level); L = p < 0 ? 0 : pD->m_States[std::size_t(p)].m_Parent; }
+            else if (!A.empty())
+            {
+                const int r = StateRow(*pD, A); if (r < 0) return "LocoOpen: no state named " + A;
+                if (pD->m_States[std::size_t(r)].m_Pose != ld::pose_kind::sub_states) return "LocoOpen: " + A + " has no sub-states (its Pose)";
+                L = pD->m_States[std::size_t(r)].m_Id;
+            }
+            m_S.OpenLevel(L);
+            std::string Out = "Top"; for (auto Id : m_S.LevelChain()) Out += " > " + m_S.StateName(Id);
+            Out += ": "; bool bFirst = true;
+            for (int i : m_S.LevelRows()) { Out += (bFirst ? "" : ", ") + pD->m_States[std::size_t(i)].m_Name; bFirst = false; }
+            return Out;
+        }
+        case kind::add:
+        {
+            std::string Pose, When, Clip, BreakBy; GetArg(m_Parser, m_hA, A); GetArg(m_Parser, m_hB, B); GetArg(m_Parser, m_hC, Pose); GetArg(m_Parser, m_hD, When); GetArg(m_Parser, m_hE, Clip); GetArg(m_Parser, m_hF, BreakBy);
+            if (A.empty() || StateRow(*pD, A) >= 0) return "LocoAdd: a state needs a new name (" + A + ")";
+            std::uint32_t Parent = m_S.m_Level;
+            if (!B.empty()) { const int p = StateRow(*pD, B); if (p < 0 || pD->m_States[std::size_t(p)].m_Pose != ld::pose_kind::sub_states) return "LocoAdd: " + B + " is not a state with sub-states"; Parent = pD->m_States[std::size_t(p)].m_Id; }
+            ld::state S; S.m_Name = A; S.m_Parent = Parent;
+            S.m_Pose = Pose == "blend" ? ld::pose_kind::blend_space : Pose == "sub" ? ld::pose_kind::sub_states : ld::pose_kind::clip;
+            if (!Clip.empty()) { for (auto& E : m_S.Clips()) if (E.m_Name == Clip) S.m_Clip = E.m_Id; if (!S.m_Clip) return "LocoAdd: the package has no clip named " + Clip; }
+            for (auto& N : Split(BreakBy, ',')) { const int b = StateRow(*pD, N); if (b < 0) return "LocoAdd: no state named " + N; S.m_BreakLock.push_back(pD->m_States[std::size_t(b)].m_Id); }
+            for (auto& W : Split(When, ';'))
+            {   // "<input name> <op> [a [b]]": the op is the first word that is one
+                static constexpr std::pair<const char*, st::op> Ops[] = { {"==", st::op::eq}, {"!=", st::op::ne}, {">=", st::op::ge}, {"<=", st::op::le}, {">", st::op::gt}, {"<", st::op::lt}, {"between", st::op::between}, {"became_true", st::op::became_true}, {"became_false", st::op::became_false} };
+                const auto Words = Split(W, ' '); std::size_t o = 0; st::op Op = st::op::any;
+                for (; o < Words.size() && Op == st::op::any; ++o) for (auto& [N, V] : Ops) if (Words[o] == N) Op = V;
+                if (Op == st::op::any) return "LocoAdd: no operator in '" + W + "'";
+                std::string In; for (std::size_t k = 0; k + 1 < o; ++k) In += (k ? " " : "") + Words[k];
+                const int i = InputRow(*pD, In); if (i < 0) return "LocoAdd: no input named " + In;
+                ld::condition C; C.m_Input = pD->m_Inputs[std::size_t(i)].m_Id; C.m_Op = Op;
+                if (o < Words.size()) C.m_A = float(std::atof(Words[o].c_str())); if (o + 1 < Words.size()) C.m_B = float(std::atof(Words[o + 1].c_str()));
+                S.m_Conditions.push_back(C);
+            }
+            m_S.Edit("Add state", [&](ld::descriptor& D)
+            {
+                S.m_Id = D.m_NextId++;
+                const int p = Parent ? D.FindState(Parent) : -1; auto& Cols = p >= 0 ? D.m_States[std::size_t(p)].m_SubColumns : D.m_Columns;
+                for (auto& C : S.m_Conditions) if (std::find(Cols.begin(), Cols.end(), C.m_Input) == Cols.end()) Cols.push_back(C.m_Input);    // (a condition's input shows as a column: no hidden rules)
+                const auto R = D.Rows(Parent); const int At = R.empty() ? (p >= 0 ? p + 1 : int(D.m_States.size())) : R.back() + 1;
+                D.m_States.insert(D.m_States.begin() + At, S);
+            });
+            m_S.ApplyEdits();
+            return "added " + A + " in " + (Parent ? m_S.StateName(Parent) : std::string("the top table"));
+        }
+        case kind::del:
+        {
+            GetArg(m_Parser, m_hA, A); const int r = StateRow(*pD, A); if (r < 0) return "LocoDelete: no state named " + A;
+            m_S.DeleteState(r); m_S.ApplyEdits();
+            return "deleted " + A;
+        }
+        case kind::blend:
+        {
+            std::string C, Add, Clear; GetArg(m_Parser, m_hA, A); GetArg(m_Parser, m_hB, B); GetArg(m_Parser, m_hC, C); GetArg(m_Parser, m_hD, Add); GetArg(m_Parser, m_hE, Clear);
+            const int r = StateRow(*pD, A); if (r < 0) return "LocoBlend: no state named " + A;
+            if (pD->m_States[std::size_t(r)].m_Pose != ld::pose_kind::blend_space) return "LocoBlend: " + A + "'s Pose is not a blend space";
+            const int x = B.empty() ? -2 : InputRow(*pD, B), y = C.empty() ? -2 : C == "none" ? -3 : InputRow(*pD, C);
+            if (x == -1) return "LocoBlend: no input named " + B; if (y == -1) return "LocoBlend: no input named " + C;
+            ld::blend_point P{};
+            if (!Add.empty())
+            {
+                const auto W = Split(Add, ' '); if (W.size() < 2) return "LocoBlend: -Add \"Clip x [y]\"";
+                for (auto& E : m_S.Clips()) if (E.m_Name == W[0]) P.m_Clip = E.m_Id; if (!P.m_Clip) return "LocoBlend: the package has no clip named " + W[0];
+                P.m_X = float(std::atof(W[1].c_str())); P.m_Y = W.size() > 2 ? float(std::atof(W[2].c_str())) : 0.0f;
+            }
+            if (x != -2 || y != -2 || !Add.empty() || Clear == "1")
+                m_S.Edit("Edit blend space", [&](ld::descriptor& D)
+                {
+                    auto& S = D.m_States[std::size_t(r)];
+                    if (x >= 0) S.m_AxisX = D.m_Inputs[std::size_t(x)].m_Id;
+                    if (y >= 0) S.m_AxisY = D.m_Inputs[std::size_t(y)].m_Id; else if (y == -3) S.m_AxisY = 0;
+                    if (Clear == "1") S.m_Points.clear();
+                    if (P.m_Clip) S.m_Points.push_back(P);
+                });
+            m_S.ApplyEdits();
+            const auto& S = m_S.Desc()->m_States[std::size_t(r)]; const auto BN = m_S.BlendNow(S);
+            std::string Out = std::format("{}: X {}, Y {};", A, S.m_AxisX ? m_S.InputName(S.m_AxisX) : "-", S.m_AxisY ? m_S.InputName(S.m_AxisY) : "-");
+            for (std::size_t k = 0; k < S.m_Points.size(); ++k) Out += std::format(" {} ({:g}, {:g}) w {:.2f};", m_S.ClipName(S.m_Points[k].m_Clip), S.m_Points[k].m_X, S.m_Points[k].m_Y, k < BN.m_W.size() ? BN.m_W[k] : 0.0f);
+            return Out + std::format(" cycle {:.2f} s", BN.m_Length);
+        }
+        case kind::newinput:
+        {
+            GetArg(m_Parser, m_hA, A); GetArg(m_Parser, m_hB, B);
+            if (A.empty() || InputRow(*pD, A) >= 0) return "LocoNewInput: an input needs a new name (" + A + ")";
+            m_S.Edit("Add input", [&](ld::descriptor& D)
+            {
+                ld::input I; I.m_Id = D.m_NextId++; I.m_Name = A;
+                I.m_Type = B == "Bool" ? st::value_type::boolean : B == "Int" ? st::value_type::integer : st::value_type::number;
+                D.m_Inputs.push_back(I);
+            });
+            m_S.ApplyEdits(); m_S.SyncInputs();
+            return "added input " + A;
         }
         }
         return {};
@@ -1339,7 +1794,7 @@ namespace xlocomotion_editor
     inline void run_doc::Rows(std::vector<tl::row_desc>& Out)
     {
         if (auto* pD = m_S.Desc())
-            for (int i = 0; i < int(pD->m_States.size()); ++i) { tl::row_desc R; R.m_Id = std::uint64_t(i) + 1; R.m_Type = 1; R.m_Name = pD->m_States[i].m_Name; R.m_bToggles = false; R.m_Color = IM_COL32(86, 132, 210, 255); Out.push_back(R); }
+            for (int i = 0; i < int(pD->m_States.size()); ++i) { tl::row_desc R; R.m_Id = std::uint64_t(i) + 1; R.m_Type = 1; R.m_Name = std::string(std::size_t(2 * std::max(0, pD->Depth(pD->m_States[i].m_Id))), ' ') + pD->m_States[i].m_Name; R.m_bToggles = false; R.m_Color = IM_COL32(86, 132, 210, 255); Out.push_back(R); }
     }
     inline void run_doc::PlaybackRange(tl::tick& A, tl::tick& B) { A = 0; B = std::max<tl::tick>(tl_per_tick_v * 30, tl::tick(m_S.m_Trace.size()) * tl_per_tick_v); }
     inline std::uint64_t run_doc::Revision() { return m_S.m_TableRev * 1000003 + m_S.m_Trace.size(); }
@@ -1350,17 +1805,18 @@ namespace xlocomotion_editor
         const int iState = int(R.m_Id) - 1; if (iState < 0 || iState >= int(pD->m_States.size())) return;
         const std::uint32_t Id = pD->m_States[iState].m_Id;
         std::uint64_t n = 0;
-        for (int k = 0; k < int(m_S.m_Trace.size()); )     // a bar while active; a mark where it was waiting
+        const auto On = [&](int k) { const auto& P = m_S.m_Paths[std::size_t(k)]; return std::find(P.begin(), P.end(), Id) != P.end(); };
+        for (int k = 0; k < int(m_S.m_Paths.size()); )     // a bar while on the active path; a mark where it was waiting
         {
-            const auto& D = m_S.m_Trace[k];
-            if (D.m_After == Id)
+            if (On(k))
             {
-                int e = k; while (e + 1 < int(m_S.m_Trace.size()) && m_S.m_Trace[e + 1].m_After == Id) ++e;
+                int e = k; while (e + 1 < int(m_S.m_Paths.size()) && On(e + 1)) ++e;
                 tl::item I; I.m_Ref = { R.m_Id, ++n }; I.m_Kind = tl::item_kind::interval; I.m_Seg = { tl::tick(k) * tl_per_tick_v, tl::tick(e + 1) * tl_per_tick_v }; I.m_Label = pD->m_States[iState].m_Name; Out.push_back(I);
                 k = e + 1; continue;
             }
-            if (iState < int(D.m_Rows.size()) && D.m_Rows[iState].m_Status == st::row_status::blocked)
-            { tl::item I; I.m_Ref = { R.m_Id, ++n }; I.m_Kind = tl::item_kind::key; I.m_Seg = { tl::tick(k) * tl_per_tick_v, tl::tick(k) * tl_per_tick_v }; I.m_Color = IM_COL32(230, 170, 60, 255); Out.push_back(I); }
+            bool bBlocked = false;
+            if (k < int(m_S.m_Trace.size())) for (auto& D : m_S.m_Trace[std::size_t(k)]) for (auto& RT : D.m_Rows) bBlocked |= RT.m_State == Id && RT.m_Status == st::row_status::blocked;
+            if (bBlocked) { tl::item I; I.m_Ref = { R.m_Id, ++n }; I.m_Kind = tl::item_kind::key; I.m_Seg = { tl::tick(k) * tl_per_tick_v, tl::tick(k) * tl_per_tick_v }; I.m_Color = IM_COL32(230, 170, 60, 255); Out.push_back(I); }
             ++k;
         }
     }

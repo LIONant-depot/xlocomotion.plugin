@@ -8,6 +8,7 @@
 // against that body and packs it). The state table is xanimation::state's; ToTable() turns this into it. Ids are stable; names are for people.
 #include "dependencies/xresource_pipeline_v2/source/xresource_pipeline.h"
 #include "dependencies/xAnimation/source/state/xanimation_state_table.h"
+#include "dependencies/xAnimation/source/blend/xanimation_blend_space.h"
 #include "plugins/xragdoll.plugin/source/xragdoll_ref.h"
 #include "xlocomotion_ref.h"
 #include <array>
@@ -139,6 +140,28 @@ namespace xlocomotion_desc
     };
     XPROPERTY_REG(rhythm_channel)
 
+    // What a state plays (R232, its POSE SOURCE): one clip; a blend space (clips at points of one or two inputs, blended by where the
+    // inputs are, every frame, no memory); or sub-states (its own table of states, the same kind as this one, nested)
+    enum class pose_kind : std::uint8_t { clip, blend_space, sub_states };
+    static constexpr auto pose_kind_v = std::array
+    { xproperty::settings::enum_item("Clip",        pose_kind::clip)
+    , xproperty::settings::enum_item("Blend space", pose_kind::blend_space)
+    , xproperty::settings::enum_item("Sub-states",  pose_kind::sub_states)
+    };
+    // A clip of a blend space, at its point (the values of the space's inputs where it plays alone)
+    struct blend_point
+    {
+        std::uint64_t   m_Clip = 0;             // a clip of the package, by its stable id
+        float           m_X = 0, m_Y = 0;
+        XPROPERTY_DEF
+        ( "BlendPoint", blend_point
+        , obj_member<"Clip", &blend_point::m_Clip>
+        , obj_member<"X",    &blend_point::m_X>
+        , obj_member<"Y",    &blend_point::m_Y>
+        )
+    };
+    XPROPERTY_REG(blend_point)
+
     inline constexpr std::uint32_t start_pose_match_v = 0xFFFFFFFFu;     // StartInStep: the clip starts at its frame nearest the pose the character has (R236, step 7)
 
     struct state
@@ -159,10 +182,30 @@ namespace xlocomotion_desc
         blend_how                   m_BlendHow = blend_how::inertialize;
         std::vector<blend_from>     m_BlendFrom;            // exceptions to BlendIn per state it comes from
         on_interrupt                m_WhenInterrupting = on_interrupt::blend;
+        std::uint32_t               m_Parent = 0;           // the sub-state whose table this row is in (0: the top table)
+        pose_kind                   m_Pose = pose_kind::clip;
+        std::uint32_t               m_AxisX = 0, m_AxisY = 0;   // a blend space's inputs (ids); no Y: a line (1D)
+        std::vector<blend_point>    m_Points;
+        std::uint32_t               m_SubInitial = 0, m_SubFallback = 0;    // sub-states: the child table's start and fallback states (0: its top row / none)
+        std::vector<std::uint32_t>  m_SubColumns;           // sub-states: the inputs its table shows as columns (the same inputs; its own subset)
         float BlendTime(std::uint32_t From) const noexcept { for (auto& E : m_BlendFrom) if (E.m_From == From) return E.m_Time; return m_BlendIn; }
         XPROPERTY_DEF
         ( "State", state
         , obj_member<"Id",          &state::m_Id, member_flags<flags::DONT_SHOW>>
+        , obj_member<"Parent",      &state::m_Parent, member_flags<flags::DONT_SHOW>>
+        , obj_member<"Pose",        &state::m_Pose, member_enum_span<pose_kind_v>, member_help<"What the state plays: one Clip; a Blend space (clips placed by one or two inputs, blended where the inputs are - a speed, a direction); or Sub-states (its own table of states, double-click the row to open it)">>
+        , obj_member<"BlendSpace",  +[](state&, bool, std::string&) {}, member_flags<flags::DONT_SAVE>     // (shown only: the editor draws the space - its axes, its clips at their points, the preview's sample)
+                    , member_help<"The clips at their points. Drag a point to move it; drag the white sample to preview another input value; right-click to add or delete a point">
+                    , member_dynamic_flags<+[](const state& O) { xproperty::flags::type F{}; F.m_bDontShow = O.m_Pose != pose_kind::blend_space; return F; }> >
+        , obj_member<"SubStates",   +[](state&, bool, std::string&) {}, member_flags<flags::DONT_SAVE>     // (shown only: the editor draws the child table's states and an Open button)
+                    , member_help<"The states inside this one: entering it enters its start state; it can be left only when its active state's exit is open (Interrupted By still breaks in)">
+                    , member_dynamic_flags<+[](const state& O) { xproperty::flags::type F{}; F.m_bDontShow = O.m_Pose != pose_kind::sub_states; return F; }> >
+        , obj_member<"AxisX",       &state::m_AxisX, member_flags<flags::DONT_SHOW>>
+        , obj_member<"AxisY",       &state::m_AxisY, member_flags<flags::DONT_SHOW>>
+        , obj_member<"Points",      &state::m_Points, member_flags<flags::DONT_SHOW>>
+        , obj_member<"SubInitial",  &state::m_SubInitial, member_flags<flags::DONT_SHOW>>
+        , obj_member<"SubFallback", &state::m_SubFallback, member_flags<flags::DONT_SHOW>>
+        , obj_member<"SubColumns",  &state::m_SubColumns, member_flags<flags::DONT_SHOW>>
         , obj_member<"Name",        &state::m_Name>
         , obj_member<"Conditions",  &state::m_Conditions, member_flags<flags::DONT_SHOW>>
         , obj_member<"Exit",        &state::m_Exit, member_enum_span<exit_v>, member_flags<flags::DONT_SHOW>>
@@ -174,8 +217,10 @@ namespace xlocomotion_desc
         , obj_member<"InterruptedBy", +[](state&, bool, std::string&) {}, member_flags<flags::DONT_SAVE>     // (shown only: the editor draws the states' names; BreakLock holds them)
                     , member_help<"States that may take over even while this one waits for its exit (a fall, a hit)">
                     , member_dynamic_flags<+[](const state& O) { xproperty::flags::type F{}; F.m_bDontShow = O.m_Exit == st::exit_kind::immediate; return F; }> >
-        , obj_member<"Clip",        &state::m_Clip, member_help<"The clip of the package the state plays: pick it from the package's clips">>
-        , obj_member<"Loop",        &state::m_bLoop, member_help<"The clip repeats while the state is active">>
+        , obj_member<"Clip",        &state::m_Clip, member_help<"The clip of the package the state plays: pick it from the package's clips">
+                    , member_dynamic_flags<+[](const state& O) { xproperty::flags::type F{}; F.m_bDontShow = O.m_Pose != pose_kind::clip; return F; }> >
+        , obj_member<"Loop",        &state::m_bLoop, member_help<"The clip (a blend space: its clips) repeats while the state is active">
+                    , member_dynamic_flags<+[](const state& O) { xproperty::flags::type F{}; F.m_bDontShow = O.m_Pose == pose_kind::sub_states; return F; }> >
         , obj_member<"StartInStep", &state::m_StartInStep, member_help<"Where the clip starts when the state is entered: at its start, or in step with a rhythm channel (the same phase of that foot the previous clip had, so the stride carries on), or pose matched (the frame whose pose, and where it is heading, is nearest the character's now)">>
         , obj_member<"BlendIn",     &state::m_BlendIn, member_help<"Seconds the switch INTO this state takes to settle: the previous motion carries on and fades into this state's (inertialization). 0 = a cut">>
         , obj_member<"BlendHow",    &state::m_BlendHow, member_enum_span<blend_how_v>, member_help<"Inertialize (default): the previous motion carries on and fades out, from any pose. Crossfade: the previous clip keeps playing and is mixed into this one (very different poses: lying -> standing)">>
@@ -205,6 +250,9 @@ namespace xlocomotion_desc
             if (!m_Bundle.empty() && m_Ragdoll.empty()) Errors.push_back("A trained controller's Bundle is set but its Ragdoll is not: a controller is trained on one body");
             for (auto& S : m_States)
             {
+                if (S.m_Parent && (FindState(S.m_Parent) < 0 || m_States[std::size_t(FindState(S.m_Parent))].m_Pose != pose_kind::sub_states)) Errors.push_back("State " + S.m_Name + ": it is inside a state that is gone or no longer has sub-states");
+                if (Depth(S.m_Id) < 0) Errors.push_back("State " + S.m_Name + ": its sub-states loop back to it");
+                if (S.m_Pose == pose_kind::blend_space && (S.m_Points.empty() || FindInput(S.m_AxisX) < 0)) Errors.push_back("State " + S.m_Name + ": a blend space needs an input on its X axis and at least one clip");
                 for (auto& C : S.m_Conditions) if (FindInput(C.m_Input) < 0) Errors.push_back("State " + S.m_Name + ": a condition tests an input that does not exist");
                 if (S.m_Exit == st::exit_kind::named && S.m_ExitMarker.empty() && !S.m_ExitRhythm) Errors.push_back("State " + S.m_Name + ": exits on a marker but names no clip event or rhythm channel");
                 if (S.m_ExitRhythm && [&] { for (auto& R : m_Rhythms) if (R.m_Id == S.m_ExitRhythm) return false; return true; }()) Errors.push_back("State " + S.m_Name + ": exits on a rhythm channel the subject no longer has");
@@ -214,20 +262,49 @@ namespace xlocomotion_desc
         int FindInput(std::uint32_t Id) const noexcept { for (int i = 0; i < int(m_Inputs.size()); ++i) if (m_Inputs[i].m_Id == Id) return i; return -1; }
         int FindState(std::uint32_t Id) const noexcept { for (int i = 0; i < int(m_States.size()); ++i) if (m_States[i].m_Id == Id) return i; return -1; }
 
+        // The rows of one table (a sub-state's id, 0: the top table), in order: indices into m_States
+        std::vector<int> Rows(std::uint32_t Parent) const { std::vector<int> V; for (int i = 0; i < int(m_States.size()); ++i) if (m_States[std::size_t(i)].m_Parent == Parent) V.push_back(i); return V; }
+        // How deep a state sits (0: the top table); -1: its parents loop
+        int Depth(std::uint32_t Id) const noexcept
+        {
+            int d = 0; for (int i = FindState(Id); i >= 0 && m_States[std::size_t(i)].m_Parent; i = FindState(m_States[std::size_t(i)].m_Parent)) if (++d > 32) return -1;
+            return d;
+        }
+
         xanimation::state::table ToTable() const
         {
-            st::table T;
+            st::table T = Level(0, 0);
             for (auto& I : m_Inputs) T.m_Inputs.push_back({ I.m_Id, I.m_Name, I.m_Type, I.m_Default });
-            for (int r = 0; r < int(m_States.size()); ++r)         // the row order is the priority: the top row wins
+            return T;
+        }
+        // One table: a sub-state's rows (the same rules as the top table's; the cells index the top table's inputs)
+        st::table Level(std::uint32_t Parent, int Deep) const
+        {
+            st::table T; const auto R = Rows(Parent);
+            for (int r = 0; r < int(R.size()); ++r)         // the row order is the priority: the top row wins
             {
-                auto& S = m_States[r];
-                st::state_def D{ S.m_Id, S.m_Name, int(m_States.size()) - r, {}, S.m_Exit, ExitMarkerId(S), S.m_Length, S.m_WhileClosed, S.m_BreakLock };
+                auto& S = m_States[std::size_t(R[std::size_t(r)])];
+                st::state_def D{ S.m_Id, S.m_Name, int(R.size()) - r, {}, S.m_Exit, ExitMarkerId(S), S.m_Length, S.m_WhileClosed, S.m_BreakLock };
                 for (auto& C : S.m_Conditions) if (const int i = FindInput(C.m_Input); i >= 0) D.m_When.push_back({ i, C.m_Op, C.m_A, C.m_B });
                 D.m_bWaitBlend = S.m_WhenInterrupting == on_interrupt::wait;
+                if (S.m_Pose == pose_kind::sub_states && Deep < 32 && !Rows(S.m_Id).empty()) D.m_Sub.push_back(Level(S.m_Id, Deep + 1));
                 T.m_States.push_back(std::move(D));
             }
-            T.m_Initial = m_Initial ? m_Initial : (m_States.empty() ? 0 : m_States.front().m_Id); T.m_Fallback = m_Fallback;
+            const std::uint32_t Ini = Parent ? (FindState(Parent) >= 0 ? m_States[std::size_t(FindState(Parent))].m_SubInitial : 0) : m_Initial;
+            const std::uint32_t Fb  = Parent ? (FindState(Parent) >= 0 ? m_States[std::size_t(FindState(Parent))].m_SubFallback : 0) : m_Fallback;
+            T.m_Initial = Ini && T.Find(Ini) >= 0 ? Ini : (T.m_States.empty() ? 0 : T.m_States.front().m_Id);
+            T.m_Fallback = Fb && T.Find(Fb) >= 0 ? Fb : 0;
             return T;
+        }
+
+        // A blend space's weights at these input values (by input index): one per point
+        void BlendWeights(const state& S, std::span<const float> Values, std::vector<float>& W) const
+        {
+            W.assign(S.m_Points.size(), 0.0f); if (S.m_Points.empty()) return;
+            std::vector<xanimation::blend_space::point> P; for (auto& B : S.m_Points) P.push_back({ B.m_X, S.m_AxisY ? B.m_Y : 0.0f });
+            const int x = FindInput(S.m_AxisX), y = FindInput(S.m_AxisY);
+            const xanimation::blend_space::point At{ x >= 0 && x < int(Values.size()) ? Values[std::size_t(x)] : 0.0f, y >= 0 && y < int(Values.size()) ? Values[std::size_t(y)] : 0.0f };
+            xanimation::blend_space::Weights(P, At, W);
         }
 
         // the subject (anything with a rig or a body)

@@ -155,16 +155,23 @@ namespace xlocomotion_compiler
                 }
             }
             const auto Table = m_Descriptor.ToTable();
-            Out = xanimation::state::ToText(Table, [&](int i) -> std::string
+            const auto ClipName = [&](std::uint64_t C, const std::string& State) { std::string N; for (auto& [Id, Nm] : Clips) if (Id == C) N = Nm;
+                if (C && N.empty()) LogMessage(xresource_pipeline::msg_type::WARNING, std::format("State '{}': a clip is not in the package (deleted?): it plays nothing in game", State));
+                return N; };
+            Out = xanimation::state::ToText(Table, [&](std::uint32_t Id) -> std::string
             {
-                if (i < 0) return {};
+                const int i = m_Descriptor.FindState(Id); if (i < 0) return {};
                 const auto& S = m_Descriptor.m_States[std::size_t(i)];
-                std::string Clip; for (auto& [Id, N] : Clips) if (Id == S.m_Clip) Clip = N;
-                if (S.m_Clip && Clip.empty()) LogMessage(xresource_pipeline::msg_type::WARNING, std::format("State '{}': its clip is not in the package (deleted?): it plays nothing in game", S.m_Name));
                 const std::uint32_t ExitEvent = S.m_Exit == xanimation::state::exit_kind::named && !S.m_ExitRhythm && !S.m_ExitMarker.empty() ? xstrtool::CRC32(S.m_ExitMarker) : 0;
                 if (S.m_Exit == xanimation::state::exit_kind::named && S.m_ExitRhythm)
                     LogMessage(xresource_pipeline::msg_type::WARNING, std::format("State '{}': its exit waits for a rhythm channel's touch-down; in game it opens at the end of its clip until the channels run in game", S.m_Name));
-                return xlocomotion::PlayLine({ S.m_Id, Clip, S.m_bLoop, S.m_BlendIn, ExitEvent, S.m_StartInStep == xlocomotion_desc::start_pose_match_v });
+                xlocomotion::state_play P{ S.m_Id, S.m_Pose == xlocomotion_desc::pose_kind::clip ? ClipName(S.m_Clip, S.m_Name) : std::string{}, S.m_bLoop, S.m_BlendIn, ExitEvent, S.m_StartInStep == xlocomotion_desc::start_pose_match_v };
+                if (S.m_Pose == xlocomotion_desc::pose_kind::blend_space)
+                {
+                    P.m_AxisX = m_Descriptor.FindInput(S.m_AxisX); P.m_AxisY = m_Descriptor.FindInput(S.m_AxisY);
+                    for (auto& B : S.m_Points) P.m_Points.push_back({ B.m_X, S.m_AxisY ? B.m_Y : 0.0f, ClipName(B.m_Clip, S.m_Name) });
+                }
+                return xlocomotion::PlayLine(P);
             });
             return {};
         }
