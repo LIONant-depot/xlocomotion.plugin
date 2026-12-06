@@ -78,6 +78,26 @@ namespace xlocomotion_editor
         std::string   Commit(const tl::plan&) override { return "the debug view is a record of the run: edit the states, then run again"; }
         void          Seek(tl::tick T) override;
     };
+    // The Timeline tab: the selected state over its clip's source time (authoring). Rows: the clip, its events (the package's, read
+    // here), each rhythm channel's touch-downs (generated), the exit (at its end: drag it), the Blend In and its per-source exceptions
+    // (drag their ends). One gesture = one undoable edit.
+    struct author_doc final : tl::document
+    {
+        session& m_S; explicit author_doc(session& S) : m_S(S) {}
+        void          Rows(std::vector<tl::row_desc>& Out) override;
+        void          PlaybackRange(tl::tick& A, tl::tick& B) override;
+        std::string   SetPlaybackRange(tl::tick, tl::tick) override { return "the range is the clip's length"; }
+        std::uint64_t Revision() override;
+        std::string   Commit(const tl::plan& P) override { std::vector<tl::text_op> Ops; for (auto& E : P.m_Entries) Ops.push_back({ E.m_Kind == tl::item_kind::key ? 'k' : 's', E.m_Ref, E.m_New }); return Apply(P.m_Revision, Ops); }
+        std::string   Apply(std::uint64_t Rev, std::span<const tl::text_op> Ops);
+    };
+    struct author_rows final : tl::row_type
+    {
+        session& m_S; explicit author_rows(session& S) : m_S(S) {}
+        void Query(const tl::row_desc& R, const tl::query& Q, std::vector<tl::item>& Out) override;
+    };
+    enum : std::uint64_t { arow_clip = 1, arow_events = 2, arow_exit = 3, arow_blend = 4, arow_rhythm = 100, arow_from = 200 };
+
     struct run_rows final : tl::row_type
     {
         session& m_S; explicit run_rows(session& S) : m_S(S) {}
@@ -87,7 +107,7 @@ namespace xlocomotion_editor
     // The preview run, driven from the console (tests, the AI): queries, never undoable, never dirty the resource
     struct run_cmd : xundo::query_command_base
     {
-        enum class kind { input, step, trace, restart, select, stop, rhythm, exit };
+        enum class kind { input, step, trace, restart, select, stop, rhythm, exit, timeline };
         session& m_S; kind m_Kind; const char* m_pHelp;
         xcmdline::parser::handle m_hA, m_hB, m_hC, m_hD;
         run_cmd(xundo::system& System, session& S, kind K, const char* pName, const char* pHelp) noexcept
@@ -97,6 +117,7 @@ namespace xlocomotion_editor
         {
             if (m_Kind == kind::input) { m_hA = m_Parser.addOption("Name", "The input's name", true, 1); m_hB = m_Parser.addOption("Value", "Its value (a bool: 0 / 1); 'off' ends the override", true, 1); }
             if (m_Kind == kind::exit) { m_hA = m_Parser.addOption("State", "The state's name", true, 1); m_hB = m_Parser.addOption("Rhythm", "A rhythm channel: the exit opens at its next touch-down", false, 1); m_hC = m_Parser.addOption("Event", "An event of the state's clip", false, 1); m_hD = m_Parser.addOption("End", "Seconds: the exit opens at its end", false, 1); }
+            if (m_Kind == kind::timeline) m_hA = m_Parser.addOption("Plan", "An edit as a drag makes it: \"rev N; key row item tick; seg row item start end 0 0 0\" (6000 ticks per second); without it: the rows and their items", false, 1);
             if (m_Kind == kind::step)  m_hA = m_Parser.addOption("Ticks", "Simulation ticks to run (default 1)", false, 1);
             if (m_Kind == kind::select) { m_hA = m_Parser.addOption("State", "The state's name", false, 1); m_hB = m_Parser.addOption("Input", "Its condition on this input (or, without -State, the input itself)", false, 1); m_hC = m_Parser.addOption("Exit", "1: its exit cell", false, 1); }
         }
@@ -113,6 +134,7 @@ namespace xlocomotion_editor
         run_cmd m_CmdSelect { m_Undo, *this, run_cmd::kind::select,  "LocoSelect",  "Selects a state, one of its condition cells or its exit cell, or an input. Usage: LocoSelect -State Stop [-Input Speed | -Exit 1] / LocoSelect -Input Speed" };
         run_cmd m_CmdRhythm { m_Undo, *this, run_cmd::kind::rhythm,  "LocoRhythm",  "The subject's rhythm channels baked over each state's clip: touch-down times (s) and the clip's length. Usage: LocoRhythm" };
         run_cmd m_CmdExit   { m_Undo, *this, run_cmd::kind::exit,    "LocoExit",    "Sets a state's exit (an undoable edit, the exit cell's picker). Usage: LocoExit -State Stop (-Rhythm \"Left foot\" | -Event Name | -End 1.2 | none: any time)" };
+        run_cmd m_CmdTimeline{ m_Undo, *this, run_cmd::kind::timeline, "LocoTimeline", "The Timeline tab of the selected state: its rows and items (ticks, 6000 per second), or -Plan to edit them as a drag would (the exit's key, a blend's end)" };
         run_cmd m_CmdStop   { m_Undo, *this, run_cmd::kind::stop,    "LocoStop",    "Stops the run and turns every Input Watch override off. Usage: LocoStop" };
         run_cmd m_CmdRestart{ m_Undo, *this, run_cmd::kind::restart, "LocoRestart", "Restarts the run from the first state, paused. Usage: LocoRestart" };
 
@@ -168,6 +190,13 @@ namespace xlocomotion_editor
         std::string                                 m_LocalBefore;
         std::function<void(xproperty::inspector&, const xproperty::type::object&, void*, std::string_view, const xproperty::any&, bool&)> m_OnLocalCustom;
 
+        // the Timeline tab (authoring the selected state over its clip)
+        author_doc                                  m_ADoc{ *this };
+        author_rows                                 m_ARows{ *this };
+        tl::state                                   m_ATL;
+        tl::transport                               m_ATr;              // its playhead: the stopped preview shows the selected state there
+        tl::registry                                m_ATypes;
+        int                                         m_ATLRow = -1;
         // the debug timeline
         run_doc                                     m_Doc{ *this };
         run_rows                                    m_Rows{ *this };
@@ -180,7 +209,7 @@ namespace xlocomotion_editor
         {
             m_Document.Load();
             BindDescriptorInspector();
-            m_Types[1] = &m_Rows;
+            m_Types[1] = &m_Rows; m_ATypes[1] = &m_ARows;
             m_OnLocalCustom = [this](xproperty::inspector&, const xproperty::type::object&, void*, std::string_view Path, const xproperty::any&, bool& bHandled)
             {
                 if (Path.ends_with("InterruptedBy")) { bHandled = true; InterruptedByField(); }
@@ -202,11 +231,13 @@ namespace xlocomotion_editor
             AddPanel("Preview",     dock::center,      [this] { RenderPreview(); }, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
             AddPanel("Descriptor",  dock::right,       [this] { m_DescriptorInspector.Show(); });
             AddPanel("Local Props", dock::right_bottom,      [this] { RenderLocalProps(); });
+            AddPanel("Timeline",    dock::bottom_wide, [this] { RenderTimeline(); });
             AddPanel("Debug",       dock::bottom_wide, [this] { RenderDebug(); });
+            m_ShowPanel = "Timeline";      // the bottom strip opens on the selected state's Timeline (Debug is the run's record)
             Stop();
         }
         ~session() override { m_Preview.Release(); }
-        int LayoutVersion() const noexcept override { return 3; }     // layout v2 (R231)
+        int LayoutVersion() const noexcept override { return 4; }     // layout v2 (R231) + the Timeline tab
         float LeftDockRatio() const noexcept override { return 0.42f; } // the Conditions table is the editor's centre
 
         ld::descriptor* Desc() noexcept { return m_Document.isLoaded() ? static_cast<ld::descriptor*>(m_Document.m_pDescriptor.get()) : nullptr; }
@@ -263,7 +294,8 @@ namespace xlocomotion_editor
         xanim_package::anim_package* Package() noexcept { return m_PackageRef.empty() ? nullptr : xresource::g_Mgr.getResource(m_PackageRef); }
 
         // The package's clips (stable id, name), read from its descriptor: what the clip picker lists, how an id becomes a clip
-        struct clip_entry { std::uint64_t m_Id; std::string m_Name; std::vector<std::string> m_Events; };
+        struct clip_event { std::string m_Name; std::int64_t m_Tick = 0, m_End = -1; };
+        struct clip_entry { std::uint64_t m_Id; std::string m_Name; std::vector<std::string> m_Events; std::vector<clip_event> m_Ev; };
         std::vector<clip_entry>                     m_ClipList;
         std::uint64_t                               m_ClipListOf = ~0ull;
         const std::vector<clip_entry>& Clips() noexcept
@@ -282,10 +314,14 @@ namespace xlocomotion_editor
             {
                 clip_entry E{ xanim_package_desc::ClipId(S, Clip), Clip.m_Name };
                 for (auto& Ev : Clip.m_Events) if (!Ev.m_Name.empty() && std::find(E.m_Events.begin(), E.m_Events.end(), Ev.m_Name) == E.m_Events.end()) E.m_Events.push_back(Ev.m_Name);
+                for (auto& Ev : Clip.m_Events) E.m_Ev.push_back({ Ev.m_Name, Ev.m_Tick, Ev.m_EndTick });
                 m_ClipList.push_back(std::move(E));
             }
             return m_ClipList;
         }
+        const clip_entry* ClipEntry(std::uint64_t Id) noexcept { if (Id) for (auto& E : Clips()) if (E.m_Id == Id) return &E; return nullptr; }
+        // A state's clip length in seconds (the compiled clip); 0: none
+        double ClipLength(std::uint32_t StateId) noexcept { auto* pP = Package(); const int c = ClipOf(StateId); if (!pP || c < 0) return 0; auto& C = pP->getClips()[c]; return C.m_FPS > 0 ? double(C.m_nFrames) / C.m_FPS : 0; }
         std::string ClipName(std::uint64_t Id) noexcept { if (!Id) return {}; for (auto& E : Clips()) if (E.m_Id == Id) return E.m_Name; return {}; }
         int ClipOf(std::uint32_t StateId) noexcept
         {
@@ -962,7 +998,7 @@ namespace xlocomotion_editor
             {
                 // which state and when: stopped = the selected state on its own clock; running = the active (or inspected) state's time
                 auto* pD = Desc(); std::uint32_t Shows = 0; double T = 0;
-                if (m_Play == play::stopped) { if (pD && m_Sel.m_Row < int(pD->m_States.size())) Shows = pD->m_States[m_Sel.m_Row].m_Id; T = 0; }      // stopped: still, its first frame
+                if (m_Play == play::stopped) { if (pD && m_Sel.m_Row < int(pD->m_States.size())) Shows = pD->m_States[m_Sel.m_Row].m_Id; T = double(m_ATr.m_Time) / tl::animation_ticks_per_second_v; }      // stopped: still, at the Timeline's playhead
                 else
                 {
                     const auto* pT = Shown(); Shows = m_iInspect >= 0 && pT ? pT->m_After : m_RT.m_Active; T = m_RT.m_TimeInState + m_ClipOffset;
@@ -1034,6 +1070,18 @@ namespace xlocomotion_editor
         //------------------------------------------------------------------------------------
         // Debug: the run's history (read-only); scrub = the table shows that tick
         //------------------------------------------------------------------------------------
+        void RenderTimeline() noexcept
+        {
+            auto* pD = Desc(); if (!pD || m_Sel.m_Row < 0 || m_Sel.m_Row >= int(pD->m_States.size())) { ImGui::TextDisabled("Select a state: its clip, events, exit and blend show here."); return; }
+            const auto& S = pD->m_States[m_Sel.m_Row];
+            if (ClipLength(S.m_Id) <= 0) { ImGui::TextDisabled("%s has no clip: pick one in Local Props.", S.m_Name.c_str()); return; }
+            if (m_ATLRow != m_Sel.m_Row) { m_ATLRow = m_Sel.m_Row; m_ATL.m_bFramed = false; m_ATL.m_Selection.clear(); m_ATr.m_Time = 0; }
+            ImGui::TextDisabled("%s over its clip (seconds of the clip). Drag the exit or a blend's end; the events are the package's (its editor edits them).", S.m_Name.c_str());
+            const float H = std::max(80.0f, ImGui::GetContentRegionAvail().y);
+            m_ATL.m_HeaderWidth = 150;
+            if (const auto& Reply = tl::Draw(m_ATL, m_ATr, m_ADoc, m_ATypes, ImVec2(0, H)); !Reply.empty()) xeditor::LogConsole(Reply, xeditor::log_source::User);
+        }
+
         void RenderDebug() noexcept
         {
             if (m_Trace.empty()) { ImGui::TextDisabled("The run's history appears here: press Play (or Step). Scrub it to see any tick's decision in the Conditions table."); return; }
@@ -1109,6 +1157,26 @@ namespace xlocomotion_editor
             m_S.ApplyEdits();       // the run decides on the edited table from its next tick
             return A + ": exit " + m_S.ExitText(m_S.Desc()->m_States[r]);
         }
+        case kind::timeline:
+        {
+            if (GetArg(m_Parser, m_hA, A) && !A.empty())
+            {
+                std::uint64_t Rev = 0; std::vector<tl::text_op> Ops;
+                if (!tl::FromText(A, Rev, Ops)) return "LocoTimeline: bad plan '" + A + "'";
+                const auto Err = m_S.m_ADoc.Apply(Rev, Ops); return Err.empty() ? "applied" : "LocoTimeline: " + Err;
+            }
+            std::vector<tl::row_desc> Rows; m_S.m_ADoc.Rows(Rows);
+            std::string Out = std::format("rev {}; ", m_S.m_ADoc.Revision());
+            for (auto& R : Rows)
+            {
+                std::vector<tl::item> Items; m_S.m_ARows.Query(R, { nullptr, -(tl::tick(1) << 40), tl::tick(1) << 40, false }, Items);
+                Out += std::format("row {} {}:", R.m_Id, R.m_Name);
+                for (auto& I : Items) Out += I.m_Kind == tl::item_kind::key ? std::format(" key {} {} {}{}", I.m_Ref.m_Item, I.m_Seg.m_Start, I.m_Label, I.m_Caps & tl::caps::move ? " (drag)" : "")
+                                                                            : std::format(" seg {} {}..{} {}{}", I.m_Ref.m_Item, I.m_Seg.m_Start, I.m_Seg.m_End, I.m_Label, I.m_Caps & tl::caps::trim ? " (trim)" : "");
+                Out += " | ";
+            }
+            return Out;
+        }
         case kind::stop:    m_S.Stop(); std::fill(m_S.m_Override.begin(), m_S.m_Override.end(), char(0)); return "stopped";
         case kind::restart: m_S.Start(session::play::paused); return "restarted: " + m_S.StateName(m_S.m_RT.m_Active);
         case kind::select:
@@ -1125,6 +1193,108 @@ namespace xlocomotion_editor
         }
         }
         return {};
+    }
+
+    inline void author_doc::Rows(std::vector<tl::row_desc>& Out)
+    {
+        auto* pD = m_S.Desc(); if (!pD || m_S.m_Sel.m_Row < 0 || m_S.m_Sel.m_Row >= int(pD->m_States.size())) return;
+        const auto& S = pD->m_States[m_S.m_Sel.m_Row];
+        const auto Add = [&](std::uint64_t Id, std::string Name, ImU32 C) { tl::row_desc R; R.m_Id = Id; R.m_Type = 1; R.m_Name = std::move(Name); R.m_bToggles = false; R.m_Color = C; Out.push_back(R); };
+        Add(arow_clip, "Clip " + m_S.ClipName(S.m_Clip), IM_COL32(86, 132, 210, 255));
+        Add(arow_events, "Events", IM_COL32(150, 150, 160, 255));
+        for (int k = 0; k < int(pD->m_Rhythms.size()); ++k) Add(arow_rhythm + k, pD->m_Rhythms[k].m_Name + " (generated)", IM_COL32(120, 170, 120, 255));
+        if (S.m_Exit != st::exit_kind::immediate) Add(arow_exit, "Exit", IM_COL32(230, 170, 60, 255));
+        Add(arow_blend, std::format("Blend In ({})", S.m_BlendHow == ld::blend_how::crossfade ? "crossfade" : "inertialize"), IM_COL32(160, 110, 210, 255));
+        for (int k = 0; k < int(S.m_BlendFrom.size()); ++k) Add(arow_from + k, "  from " + (S.m_BlendFrom[k].m_From ? m_S.StateName(S.m_BlendFrom[k].m_From) : std::string("?")), IM_COL32(160, 110, 210, 255));
+    }
+    inline void author_doc::PlaybackRange(tl::tick& A, tl::tick& B)
+    {
+        auto* pD = m_S.Desc(); A = 0; B = tl::animation_ticks_per_second_v;
+        if (pD && m_S.m_Sel.m_Row >= 0 && m_S.m_Sel.m_Row < int(pD->m_States.size()))
+        {   // the clip, and past it what the state reaches (an exit after a clip that holds its last frame, a long blend)
+            const auto& S = pD->m_States[m_S.m_Sel.m_Row];
+            double L = std::max<double>(m_S.ClipLength(S.m_Id), S.m_BlendIn); if (S.m_Exit == st::exit_kind::at_end) L = std::max<double>(L, S.m_Length);
+            for (auto& E : S.m_BlendFrom) L = std::max<double>(L, E.m_Time);
+            B = std::max<tl::tick>(1, tl::tick(std::llround(L * tl::animation_ticks_per_second_v)));
+        }
+    }
+    // what the rows show of the selected state, hashed (m_TableRev is no use here: it moves every frame while the document is unsaved)
+    inline std::uint64_t author_doc::Revision()
+    {
+        auto* pD = m_S.Desc(); std::uint64_t H = 1469598103934665603ull;
+        const auto Mix = [&](std::uint64_t V) { H = (H ^ V) * 1099511628211ull; };
+        Mix(std::uint64_t(m_S.m_Sel.m_Row + 1));
+        if (pD && m_S.m_Sel.m_Row >= 0 && m_S.m_Sel.m_Row < int(pD->m_States.size()))
+        {
+            const auto& S = pD->m_States[m_S.m_Sel.m_Row];
+            const auto F = [&](float f) { std::uint32_t u; std::memcpy(&u, &f, 4); Mix(u); };
+            Mix(S.m_Id); Mix(S.m_Clip); Mix(std::uint64_t(S.m_Exit)); Mix(S.m_ExitRhythm); Mix(std::hash<std::string>{}(S.m_ExitMarker)); Mix(std::uint64_t(S.m_BlendHow)); F(S.m_Length); F(S.m_BlendIn);
+            for (auto& E : S.m_BlendFrom) { Mix(E.m_From); F(E.m_Time); }
+            Mix(pD->m_Rhythms.size()); Mix(m_S.ClipOf(S.m_Id));
+        }
+        return H & 0x7FFFFFFFFFFFFFFFull;     // (the text plan reads it back as a signed number)
+    }
+    inline std::string author_doc::Apply(std::uint64_t Rev, std::span<const tl::text_op> Ops)
+    {
+        auto* pD = m_S.Desc(); if (!pD || m_S.m_Sel.m_Row < 0 || m_S.m_Sel.m_Row >= int(pD->m_States.size())) return "select a state";
+        if (Rev != Revision()) return "the state changed since: try again";
+        const int Row = m_S.m_Sel.m_Row; const auto& S = pD->m_States[Row];
+        constexpr double tps = double(tl::animation_ticks_per_second_v);
+        for (auto& O : Ops)
+        {
+            const auto R = O.m_Ref.m_Row;
+            const bool bOk = R == arow_exit ? S.m_Exit == st::exit_kind::at_end && O.m_Kind == 'k'
+                           : R == arow_blend || (R >= arow_from && R < arow_from + S.m_BlendFrom.size()) ? O.m_Kind == 's' : false;
+            if (!bOk) return "only the exit (at its end) and the blends are dragged here; the events are the package's";
+        }
+        m_S.Edit("Timeline edit", [&](ld::descriptor& D)
+        {
+            auto& X = D.m_States[Row];
+            for (auto& O : Ops)
+            {
+                const auto R = O.m_Ref.m_Row; const float Len = float(double(std::max<tl::tick>(0, O.m_Seg.m_End - O.m_Seg.m_Start)) / tps);
+                if (R == arow_exit)       X.m_Length = float(double(std::max<tl::tick>(0, O.m_Seg.m_Start)) / tps);
+                else if (R == arow_blend) X.m_BlendIn = Len;
+                else                      X.m_BlendFrom[std::size_t(R - arow_from)].m_Time = Len;
+            }
+        });
+        m_S.ApplyEdits();
+        return {};
+    }
+    inline void author_rows::Query(const tl::row_desc& R, const tl::query&, std::vector<tl::item>& Out)
+    {
+        auto* pD = m_S.Desc(); if (!pD || m_S.m_Sel.m_Row < 0 || m_S.m_Sel.m_Row >= int(pD->m_States.size())) return;
+        const auto& S = pD->m_States[m_S.m_Sel.m_Row];
+        constexpr double tps = double(tl::animation_ticks_per_second_v);
+        const auto T = [&](double Seconds) { return tl::tick(std::llround(Seconds * tps)); };
+        const auto Key = [&](std::uint64_t k, tl::tick At, std::string Label, std::uint32_t Caps, std::uint32_t C = 0) { tl::item I; I.m_Ref = { R.m_Id, k }; I.m_Kind = tl::item_kind::key; I.m_Seg = { At, At }; I.m_Caps = Caps; I.m_Label = std::move(Label); I.m_Color = C; Out.push_back(I); };
+        const auto Seg = [&](std::uint64_t k, tl::tick A, tl::tick B, std::string Label, std::uint32_t Caps) { tl::item I; I.m_Ref = { R.m_Id, k }; I.m_Kind = tl::item_kind::segment; I.m_Seg = { A, B }; I.m_Caps = Caps; I.m_Label = std::move(Label); Out.push_back(I); };
+        constexpr std::uint32_t exit_col_v = IM_COL32(230, 170, 60, 255);
+        const bool bNamed = S.m_Exit == st::exit_kind::named;
+        const auto* pC = m_S.ClipEntry(S.m_Clip);
+        const int c = m_S.ClipOf(S.m_Id);
+        if (R.m_Id == arow_clip) Seg(1, 0, T(m_S.ClipLength(S.m_Id)), m_S.ClipName(S.m_Clip) + (S.m_bLoop ? " (loops)" : ""), tl::caps::none);
+        else if (R.m_Id == arow_events)
+        {
+            if (pC) for (int k = 0; k < int(pC->m_Ev.size()); ++k)
+            {
+                const auto& E = pC->m_Ev[k]; const bool bExit = bNamed && !S.m_ExitRhythm && E.m_Name == S.m_ExitMarker;
+                if (E.m_End >= 0) Seg(k + 1, E.m_Tick, E.m_End, E.m_Name, tl::caps::none); else Key(k + 1, E.m_Tick, E.m_Name, tl::caps::none, bExit ? exit_col_v : 0);
+            }
+        }
+        else if (R.m_Id >= arow_rhythm && R.m_Id < arow_rhythm + pD->m_Rhythms.size())
+        {
+            const auto& Ch = pD->m_Rhythms[std::size_t(R.m_Id - arow_rhythm)]; const bool bExit = bNamed && S.m_ExitRhythm == Ch.m_Id;
+            if (const auto* pT = m_S.Track(c, Ch)) for (int k = 0; k < int(pT->m_Down.size()); ++k) Key(k + 1, T(pT->m_Down[k]), bExit ? "touch-down: exit" : "touch-down", tl::caps::none, bExit ? exit_col_v : 0);
+        }
+        else if (R.m_Id == arow_exit)
+        {
+            if (S.m_Exit == st::exit_kind::at_end) Key(1, T(S.m_Length), std::format("exit at {:g} s", S.m_Length), tl::caps::move);
+            else if (S.m_ExitRhythm) { if (const auto* pR = m_S.Rhythm(S.m_ExitRhythm)) if (const auto* pT = m_S.Track(c, *pR)) for (int k = 0; k < int(pT->m_Down.size()); ++k) Key(k + 1, T(pT->m_Down[k]), "on " + pR->m_Name + " touch-down", tl::caps::none); }
+            else if (pC) { std::uint64_t k = 0; for (auto& E : pC->m_Ev) if (E.m_Name == S.m_ExitMarker) Key(++k, E.m_Tick, "on " + E.m_Name, tl::caps::none); }
+        }
+        else if (R.m_Id == arow_blend) Seg(1, 0, T(S.m_BlendIn), std::format("{:.2f} s", S.m_BlendIn), tl::caps::trim);
+        else if (R.m_Id >= arow_from && R.m_Id < arow_from + S.m_BlendFrom.size()) { const auto& E = S.m_BlendFrom[std::size_t(R.m_Id - arow_from)]; Seg(1, 0, T(E.m_Time), std::format("{:.2f} s", E.m_Time), tl::caps::trim); }
     }
 
     inline void run_doc::Rows(std::vector<tl::row_desc>& Out)
