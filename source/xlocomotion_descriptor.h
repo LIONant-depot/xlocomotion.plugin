@@ -171,6 +171,7 @@ namespace xlocomotion_desc
         anim_package_ref            m_Package   = {};
         // the decision table (people edit it in the editor's Conditions panel; the property view hides it)
         std::vector<input>          m_Inputs;
+        std::vector<std::uint32_t>  m_Columns;              // the inputs the table shows as condition columns, in order (a subset the user picks, R234)
         std::vector<state>          m_States;
         std::uint32_t               m_Initial   = 0;
         std::uint32_t               m_Fallback  = 0;
@@ -186,6 +187,7 @@ namespace xlocomotion_desc
         , obj_member<"Preview",    &descriptor::m_Preview,  member_help<"The mesh shown in the editor's preview">>
         , obj_member<"Package",    &descriptor::m_Package,  member_help<"The animation package the states' clips come from">>
         , obj_member<"Inputs",     &descriptor::m_Inputs,   member_flags<flags::DONT_SHOW>>
+        , obj_member<"Columns",    &descriptor::m_Columns,  member_flags<flags::DONT_SHOW>>
         , obj_member<"States",     &descriptor::m_States,   member_flags<flags::DONT_SHOW>>
         , obj_member<"Initial",    &descriptor::m_Initial,  member_flags<flags::DONT_SHOW>>
         , obj_member<"Fallback",   &descriptor::m_Fallback, member_flags<flags::DONT_SHOW>>

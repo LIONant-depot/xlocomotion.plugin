@@ -504,15 +504,40 @@ namespace xlocomotion_editor
             Edit("Move state", [&](ld::descriptor& D) { auto S = D.m_States[From]; D.m_States.erase(D.m_States.begin() + From); D.m_States.insert(D.m_States.begin() + To, S); });
             m_Sel = { To };
         }
+        // A new input, shown as a column at At
         void AddInput(int At) noexcept
         {
-            Edit("Add input", [&](ld::descriptor& D) { ld::input I; I.m_Id = D.m_NextId++; I.m_Name = std::format("Input {}", I.m_Id); D.m_Inputs.insert(D.m_Inputs.begin() + std::clamp(At, 0, int(D.m_Inputs.size())), I); });
-            m_Sel.m_Input = std::clamp(At, 0, int(Desc()->m_Inputs.size()) - 1); m_Sel.m_bHeader = true; m_Sel.m_bExit = false;
+            Edit("Add input", [&](ld::descriptor& D) { ld::input I; I.m_Id = D.m_NextId++; I.m_Name = std::format("Input {}", I.m_Id); D.m_Inputs.push_back(I); D.m_Columns.insert(D.m_Columns.begin() + std::clamp(At, 0, int(D.m_Columns.size())), I.m_Id); });
+            m_Sel.m_Input = int(Desc()->m_Inputs.size()) - 1; m_Sel.m_bHeader = true; m_Sel.m_bExit = false;
         }
         void DeleteInput(int i) noexcept
         {
-            Edit("Delete input", [&](ld::descriptor& D) { const auto Id = D.m_Inputs[i].m_Id; D.m_Inputs.erase(D.m_Inputs.begin() + i); for (auto& S : D.m_States) std::erase_if(S.m_Conditions, [&](auto& C) { return C.m_Input == Id; }); });
+            Edit("Delete input", [&](ld::descriptor& D) { const auto Id = D.m_Inputs[i].m_Id; D.m_Inputs.erase(D.m_Inputs.begin() + i); std::erase(D.m_Columns, Id); for (auto& S : D.m_States) std::erase_if(S.m_Conditions, [&](auto& C) { return C.m_Input == Id; }); });
             m_Sel.m_Input = -1; m_Sel.m_bHeader = false;
+        }
+        // An existing input becomes a column at At / a column leaves the table (its conditions go with it: no hidden rules)
+        void ShowColumn(std::uint32_t Id, int At) noexcept { Edit("Add column", [&](ld::descriptor& D) { D.m_Columns.insert(D.m_Columns.begin() + std::clamp(At, 0, int(D.m_Columns.size())), Id); }); }
+        void HideColumn(std::uint32_t Id) noexcept
+        {
+            Edit("Remove column", [&](ld::descriptor& D) { std::erase(D.m_Columns, Id); for (auto& S : D.m_States) std::erase_if(S.m_Conditions, [&](auto& C) { return C.m_Input == Id; }); });
+            m_Sel.m_Input = -1; m_Sel.m_bHeader = false;
+        }
+        // The menu that adds a column at At: an input not shown yet, or a new one
+        void AddColumnMenu(int At) noexcept
+        {
+            auto* pD = Desc(); if (!pD) return;
+            for (auto& In : pD->m_Inputs)
+                if (std::find(pD->m_Columns.begin(), pD->m_Columns.end(), In.m_Id) == pD->m_Columns.end())
+                    if (ImGui::MenuItem(In.m_Name.c_str())) { ShowColumn(In.m_Id, At); return; }
+            if (pD->m_Columns.size() < pD->m_Inputs.size()) ImGui::Separator();
+            if (ImGui::MenuItem("New input")) AddInput(At);
+        }
+        // The columns: input indices of m_Columns (an id without its input is skipped)
+        std::vector<int> Columns() const noexcept
+        {
+            std::vector<int> V; auto* pD = const_cast<session*>(this)->Desc(); if (!pD) return V;
+            for (auto Id : pD->m_Columns) if (const int i = pD->FindInput(Id); i >= 0) V.push_back(i);
+            return V;
         }
 
 
@@ -527,19 +552,19 @@ namespace xlocomotion_editor
             if (pT) Winner = pD->FindState(pT->m_After);
             else for (int i = 0; i < int(m_Table.m_States.size()) && Winner < 0; ++i) { bool b = true; for (auto& C : m_Table.m_States[i].m_When) b &= C.m_Input < int(Snap.m_Values.size()) && st::CellHolds(C, Snap); if (b) Winner = i; }
 
-            const int nIn = int(pD->m_Inputs.size());
+            const auto Cols = Columns(); const int nIn = int(Cols.size());
             if (!ImGui::BeginTable("##conds", 3 + nIn, ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit)) return;
             ImGui::TableSetupScrollFreeze(2, 2);
             const auto ColW = [](const std::string& Header) { return std::max(90.0f, ImGui::CalcTextSize(Header.c_str()).x + 16); };
             ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed, 100);
             ImGui::TableSetupColumn("Exit", ImGuiTableColumnFlags_WidthFixed, 115);
-            for (int c = 0; c < nIn; ++c) ImGui::TableSetupColumn(pD->m_Inputs[c].m_Name.c_str(), ImGuiTableColumnFlags_WidthFixed, ColW(pD->m_Inputs[c].m_Name + " (" + pD->m_Inputs[c].m_Unit + ")"));
+            for (int c = 0; c < nIn; ++c) { const auto& In = pD->m_Inputs[Cols[c]]; ImGui::TableSetupColumn(In.m_Name.c_str(), ImGuiTableColumnFlags_WidthFixed, ColW(In.m_Name + " (" + In.m_Unit + ")")); }
             ImGui::TableSetupColumn("##add", ImGuiTableColumnFlags_WidthFixed, 26);
 
             // the group row: which columns are conditions (on the inputs) and which are what the state sets (its outputs)
             ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
             ImGui::TableSetColumnIndex(2); ImGui::TextDisabled("Conditions");
-            if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Conditions", "One column per input (a value a script returns). A cell tests it: green while true, red while false. A state can win only when all its cells are green" });
+            if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Conditions", "One column per input you add (a value a script returns); inputs no state tests stay out of the table (Input Watch lists them all). A cell tests its input: green while true, red while false. A state can win only when all its cells are green" });
             // headers: an input's header selects the input (Local Props shows it); right-click for add / delete
             ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
             ImGui::TableSetColumnIndex(1); ImGui::TableHeader("Exit");
@@ -548,23 +573,28 @@ namespace xlocomotion_editor
             if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "State", "Each row is a state: the label of a set of conditions. The top row whose conditions all hold wins. Drag a label to reorder; right-click for more" });
             for (int c = 0; c < nIn; ++c)
             {
-                auto& In = pD->m_Inputs[c]; ImGui::TableSetColumnIndex(2 + c); ImGui::PushID(1000 + c);
+                const int ii = Cols[c]; auto& In = pD->m_Inputs[ii]; ImGui::TableSetColumnIndex(2 + c); ImGui::PushID(1000 + c);
                 ImGui::TableHeader(In.m_Unit.empty() ? In.m_Name.c_str() : std::format("{} ({})", In.m_Name, In.m_Unit).c_str());
-                if (ImGui::IsItemClicked()) { m_Sel.m_Input = c; m_Sel.m_bHeader = true; m_Sel.m_bExit = false; }
-                if (m_Sel.m_bHeader && m_Sel.m_Input == c) ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), blue_v, 2.0f, ImDrawFlags_None, 2.0f);
+                if (ImGui::IsItemClicked()) { m_Sel.m_Input = ii; m_Sel.m_bHeader = true; m_Sel.m_bExit = false; }
+                if (m_Sel.m_bHeader && m_Sel.m_Input == ii) ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), blue_v, 2.0f, ImDrawFlags_None, 2.0f);
+                bool bDone = false;
                 if (ImGui::BeginPopupContextItem("##hdr"))
                 {
-                    if (ImGui::MenuItem("Add input before")) AddInput(c);
-                    if (ImGui::MenuItem("Add input after")) AddInput(c + 1);
-                    if (ImGui::MenuItem("Delete input")) DeleteInput(c);
+                    const auto Id = In.m_Id;
+                    if (ImGui::BeginMenu("Add column before")) { AddColumnMenu(c); ImGui::EndMenu(); }
+                    if (ImGui::BeginMenu("Add column after")) { AddColumnMenu(c + 1); ImGui::EndMenu(); }
+                    if (ImGui::MenuItem("Remove from the table")) { HideColumn(Id); bDone = true; }
+                    if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Remove from the table", "The column and its conditions go; the input stays (Input Watch)" });
+                    if (!bDone && ImGui::MenuItem("Delete input")) { DeleteInput(ii); bDone = true; }
                     ImGui::EndPopup();
                 }
                 ImGui::PopID();
-                if (c >= int(pD->m_Inputs.size())) break;
+                if (bDone || Desc() != pD || int(Columns().size()) != nIn) break;
             }
             ImGui::TableSetColumnIndex(2 + nIn);
-            if (ImGui::SmallButton("+##input")) AddInput(nIn);
-            if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Add input", "A new input: a value a script function returns (a speed, an intent, a door's angle); its conditions go in its column" });
+            if (ImGui::SmallButton("+##input")) ImGui::OpenPopup("##addcol");
+            if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Add column", "Test another input here: one not in the table yet, or a new one (a value a script function returns: a speed, an intent, a door's angle)" });
+            if (ImGui::BeginPopup("##addcol")) { AddColumnMenu(nIn); ImGui::EndPopup(); }
 
             for (int i = 0; i < int(pD->m_States.size()); ++i)
             {
@@ -614,16 +644,16 @@ namespace xlocomotion_editor
                 for (int c = 0; c < nIn && !bChanged; ++c)
                 {
                     ImGui::TableSetColumnIndex(2 + c); ImGui::PushID(c);
-                    const auto& In = pD->m_Inputs[c];
+                    const int ii = Cols[c]; const auto& In = pD->m_Inputs[ii];
                     const int k = FindCond(S, In.m_Id);
-                    if (k >= 0 && c < int(Snap.m_Values.size()))
+                    if (k >= 0 && ii < int(Snap.m_Values.size()))
                     {
-                        st::cell Cell{ c, S.m_Conditions[k].m_Op, S.m_Conditions[k].m_A, S.m_Conditions[k].m_B };
+                        st::cell Cell{ ii, S.m_Conditions[k].m_Op, S.m_Conditions[k].m_A, S.m_Conditions[k].m_B };
                         ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, st::CellHolds(Cell, Snap) ? green_v : red_v);
                     }
-                    const bool bSel = m_Sel.m_Row == i && m_Sel.m_Input == c && !m_Sel.m_bHeader && !m_Sel.m_bExit;
-                    if (CellArea("##cell", bSel, Min, Max)) SelectCell({ i, c });
-                    if (bSel) { ImGui::SetCursorScreenPos(Min); const auto nBefore = pD->m_States.size(); ConditionEditor(i, c); bChanged = Desc() != pD || pD->m_States.size() != nBefore; }
+                    const bool bSel = m_Sel.m_Row == i && m_Sel.m_Input == ii && !m_Sel.m_bHeader && !m_Sel.m_bExit;
+                    if (CellArea("##cell", bSel, Min, Max)) SelectCell({ i, ii });
+                    if (bSel) { ImGui::SetCursorScreenPos(Min); const auto nBefore = pD->m_States.size(); ConditionEditor(i, ii); bChanged = Desc() != pD || pD->m_States.size() != nBefore; }
                     else if (k >= 0) CellText(Min, CondText(S.m_Conditions[k], In));
                     ImGui::PopID();
                 }
