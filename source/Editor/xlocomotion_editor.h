@@ -132,6 +132,10 @@ namespace xlocomotion_editor
         std::uint64_t                               m_Ticks = 0, m_ShownTicks = 0;
         int                                         m_nShown = 0;
         double                                      m_ClipOffset = 0;
+        bool                                        m_bBlendCut = false;    // the last switch interrupted a blend and cuts (When Interrupting: Cut)
+        int                                         m_ShownClip = -1; float m_ShownTime = 0;   // the clip and time shown last (a crossfade keeps playing it)
+        struct xfade { bool m_bActive = false, m_bFrozen = false; int m_Clip = -1; float m_From = 0, m_Elapsed = 0, m_Time = 0; xanimation::pose m_Frozen, m_Old; };
+        xfade                                       m_XFade;                // the preview's crossfade (Blend How: Crossfade)
         bool                                        m_bInStep = false;  // the active state started in step with a rhythm channel   // the active state's clip time at its entry (start in step); clip time = time in state + this
         std::map<std::uint64_t, xanimation::rhythm::track> m_Tracks;     // (clip << 32 | bone name hash) -> the channel baked over the clip
         std::function<void(xproperty::inspector&, const xproperty::type::object&, void*, std::string_view, const xproperty::any&, bool&)> m_OnDescCustom;
@@ -181,6 +185,7 @@ namespace xlocomotion_editor
             {
                 if (Path.ends_with("InterruptedBy")) { bHandled = true; InterruptedByField(); }
                 else if (Path.ends_with("StartInStep")) { bHandled = true; StartInStepField(); }
+                else if (const auto k = Path.find("BlendFrom["); k != std::string_view::npos && Path.ends_with("/From")) { bHandled = true; BlendFromField(std::atoi(std::string(Path.substr(k + 10)).c_str())); }
                 else if (Path.ends_with("/Clip") || Path == "Clip") { bHandled = true; ClipField(); }
             };
             m_LocalInspector.m_Inspector.m_OnCustomRenderReplaceValue.Register(m_OnLocalCustom);
@@ -239,7 +244,7 @@ namespace xlocomotion_editor
             auto* pD = Desc();
             m_Table = pD ? pD->ToTable() : st::table{};
             m_RT.Begin(m_Table); m_Snap.Init(m_Table); SyncInputs();
-            m_Trace.clear(); m_Snaps.clear(); m_Fired.clear(); m_iInspect = -1; m_Acc = 0; ++m_TableRev; m_Play = play::stopped; m_ClipOffset = 0; m_bInStep = false;
+            m_Trace.clear(); m_Snaps.clear(); m_Fired.clear(); m_iInspect = -1; m_Acc = 0; ++m_TableRev; m_Play = play::stopped; m_ClipOffset = 0; m_bInStep = false; m_bBlendCut = false; m_RT.m_BlendLeft = 0; m_XFade.m_bActive = false;
         }
         void Start(play P) noexcept { Stop(); m_Play = P; }
 
@@ -349,6 +354,19 @@ namespace xlocomotion_editor
         }
         const ld::rhythm_channel* Rhythm(std::uint32_t Id) noexcept { auto* pD = Desc(); if (pD && Id) for (auto& R : pD->m_Rhythms) if (R.m_Id == Id) return &R; return nullptr; }
 
+        // A Blend In exception's From: one of the other states
+        void BlendFromField(int k) noexcept
+        {
+            auto* pD = Desc(); if (!pD || m_Sel.m_Row < 0 || m_Sel.m_Row >= int(pD->m_States.size())) return;
+            const int Row = m_Sel.m_Row; auto& S = pD->m_States[Row]; if (k < 0 || k >= int(S.m_BlendFrom.size())) return;
+            const auto Cur = S.m_BlendFrom[k].m_From;
+            ImGui::SetNextItemWidth(-1);
+            if (!ImGui::BeginCombo(std::format("##from{}", k).c_str(), Cur ? StateName(Cur).c_str() : "(pick a state)")) return;
+            for (auto& O : pD->m_States)
+                if (O.m_Id != S.m_Id && ImGui::Selectable(O.m_Name.c_str(), O.m_Id == Cur)) { const auto Id = O.m_Id; Edit("Blend from", [&](ld::descriptor& D) { D.m_States[Row].m_BlendFrom[k].m_From = Id; }); break; }
+            ImGui::EndCombo();
+        }
+
         // StartInStep: "(clip start)" or one of the subject's rhythm channels
         void StartInStepField() noexcept
         {
@@ -369,7 +387,7 @@ namespace xlocomotion_editor
             SyncInputs();
             m_Snap.m_Values.resize(m_Table.m_Inputs.size()); m_Snap.m_Prev.resize(m_Table.m_Inputs.size());
             for (int i = 0; i < int(m_Snap.m_Values.size()); ++i) m_Snap.m_Values[i] = InputValue(i);
-            const std::uint32_t Before = m_RT.m_Active; const double T0 = m_RT.m_TimeInState + m_ClipOffset;
+            const std::uint32_t Before = m_RT.m_Active; const double T0 = m_RT.m_TimeInState + m_ClipOffset; const bool bWasBlending = m_RT.m_BlendLeft > 0;
             m_Snaps.push_back(m_Snap);
             m_Trace.push_back(m_RT.Decide(m_Table, m_Snap, m_Trace.size() + 1));
             m_RT.Advance(m_Table, tick_dt_v); ++m_Ticks;
@@ -378,6 +396,8 @@ namespace xlocomotion_editor
             {
                 m_ClipOffset = 0; m_bInStep = false;
                 const int si = pD->FindState(m_RT.m_Active);
+                m_bBlendCut = si >= 0 && bWasBlending && pD->m_States[si].m_WhenInterrupting == ld::on_interrupt::cut;
+                m_RT.m_BlendLeft = si < 0 || m_bBlendCut ? 0 : pD->m_States[si].BlendTime(Before);     // the table's "wait" reads it
                 if (const auto* pR = si >= 0 ? Rhythm(pD->m_States[si].m_StartInStep) : nullptr)
                     if (const auto *pOld = Track(ClipOf(Before), *pR), *pNew = Track(ClipOf(m_RT.m_Active), *pR); pOld && pNew)
                         if (const float Ph = pOld->Phase(float(T0 + tick_dt_v)); Ph >= 0)
@@ -722,7 +742,7 @@ namespace xlocomotion_editor
                 if (i == Winner && pR && pR->m_Status == st::row_status::failed)       // active though its own cells fail: say why
                     Label += pT->m_bExitOpen || S.m_Exit == st::exit_kind::immediate ? "  (nothing matches: fallback)" : "  (held until its exit)";
                 if (ImGui::Selectable(Label.c_str(), m_Sel.m_Row == i, 0, ImVec2(0, ImGui::GetFrameHeight()))) SelectCell({ i });
-                if (bBlocked) { ImGui::PopStyleColor(); if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Waiting", std::format("All its conditions hold, but {} has not reached its exit yet ({})", StateName(pT->m_Before), ExitText(pD->m_States[std::max(0, pD->FindState(pT->m_Before))])) }); }
+                if (bBlocked) { ImGui::PopStyleColor(); if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Waiting", pT->m_Reason == st::reason::wait_blend ? std::format("All its conditions hold; it waits for the switch into {} to finish blending (When Interrupting: Wait)", StateName(pT->m_Before)) : std::format("All its conditions hold, but {} has not reached its exit yet ({})", StateName(pT->m_Before), ExitText(pD->m_States[std::max(0, pD->FindState(pT->m_Before))])) }); }
                 if (bRowSel) ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), blue_v, 2.0f, ImDrawFlags_None, 2.0f);
                 if (ImGui::BeginDragDropSource()) { ImGui::SetDragDropPayload("LOCO_ROW", &i, sizeof(int)); ImGui::TextUnformatted(S.m_Name.c_str()); ImGui::EndDragDropSource(); }
                 if (ImGui::BeginDragDropTarget()) { if (auto* pP = ImGui::AcceptDragDropPayload("LOCO_ROW")) { const int From = *static_cast<const int*>(pP->Data); ImGui::EndDragDropTarget(); ImGui::PopID(); MoveState(From, i); break; } ImGui::EndDragDropTarget(); }
@@ -958,16 +978,33 @@ namespace xlocomotion_editor
                     const bool bRunning = m_Play != play::stopped && m_iInspect < 0;
                     const float Dt = float(double(m_Ticks - m_ShownTicks) * tick_dt_v);
                     SampleLocal(*pP, c, Time, m_NewPose);
-                    if (!bRunning || m_nShown == 0 || m_Shown[0].count() != m_NewPose.count()) { m_Inert.m_bActive = false; m_nShown = 0; }
+                    if (!bRunning || m_nShown == 0 || m_Shown[0].count() != m_NewPose.count()) { m_Inert.m_bActive = false; m_XFade.m_bActive = false; m_nShown = 0; }
                     else if (Shows != m_ShownState && Dt > 0)
                     {
-                        const float Blend = si >= 0 ? pD->m_States[si].m_BlendIn : 0.2f;
-                        if (Blend > 0 && m_nShown >= 2) { SampleLocal(*pP, c, std::max(0.0f, Time - Dt), m_NewPrev); SampleLocal(*pP, c, std::max(0.0f, Time - 2 * Dt), m_NewPrev2); m_Inert.Start(m_Shown[0], m_Shown[1], m_NewPrev, m_NewPrev2, Dt, Blend * 0.25f); }     // the new source at the shown poses' instants
+                        const float Blend = m_bBlendCut ? 0.0f : si >= 0 ? pD->m_States[si].BlendTime(m_ShownState) : 0.2f;
+                        const bool bInterrupting = m_Inert.m_bActive || m_XFade.m_bActive;
+                        m_XFade.m_bActive = false;
+                        if (Blend > 0 && si >= 0 && pD->m_States[si].m_BlendHow == ld::blend_how::crossfade)
+                        {   // the previous clip keeps playing and is mixed out; interrupting a blend (or no clip before): from the pose shown, frozen
+                            m_Inert.m_bActive = false;
+                            m_XFade.m_bActive = true; m_XFade.m_bFrozen = bInterrupting || m_ShownClip < 0; m_XFade.m_Frozen = m_Shown[0];
+                            m_XFade.m_Clip = m_ShownClip; m_XFade.m_From = m_ShownTime; m_XFade.m_Elapsed = 0; m_XFade.m_Time = Blend;
+                        }
+                        else if (Blend > 0 && m_nShown >= 2) { SampleLocal(*pP, c, std::max(0.0f, Time - Dt), m_NewPrev); SampleLocal(*pP, c, std::max(0.0f, Time - 2 * Dt), m_NewPrev2); m_Inert.Start(m_Shown[0], m_Shown[1], m_NewPrev, m_NewPrev2, Dt, Blend * 0.25f); }     // the new source at the shown poses' instants
                         else m_Inert.m_bActive = false;
                     }
                     if (bRunning && Dt > 0) m_Inert.Apply(m_NewPose, Dt);
                     else if (bRunning && m_Inert.m_bActive) m_Inert.Apply(m_NewPose, 0);
-                    if (!bRunning || Dt > 0) { m_Shown[1] = m_Shown[0]; m_Shown[0] = m_NewPose; m_nShown = std::min(m_nShown + 1, 2); m_ShownTicks = m_Ticks; m_ShownState = Shows; }
+                    if (bRunning && m_XFade.m_bActive)
+                    {
+                        m_XFade.m_Elapsed += Dt;
+                        const float w = std::clamp(m_XFade.m_Elapsed / m_XFade.m_Time, 0.0f, 1.0f), sw = w * w * (3 - 2 * w);
+                        if (!m_XFade.m_bFrozen) SampleLocal(*pP, m_XFade.m_Clip, m_XFade.m_From + m_XFade.m_Elapsed, m_XFade.m_Old);
+                        const auto& Old = m_XFade.m_bFrozen ? m_XFade.m_Frozen : m_XFade.m_Old;
+                        if (Old.count() == m_NewPose.count()) for (int b = 0; b < m_NewPose.count(); ++b) m_NewPose.set(b, xmath::transform3::fromBlend(Old.get(b), m_NewPose.get(b), sw));
+                        if (w >= 1) m_XFade.m_bActive = false;
+                    }
+                    if (!bRunning || Dt > 0) { m_Shown[1] = m_Shown[0]; m_Shown[0] = m_NewPose; m_nShown = std::min(m_nShown + 1, 2); m_ShownTicks = m_Ticks; m_ShownState = Shows; m_ShownClip = c; m_ShownTime = Time; }
                     // to the model: one forward pass (parent before child)
                     { auto Bones = pSkeleton->getBones(); m_PoseWorlds.resize(Bones.size());
                       for (int b = 0; b < int(Bones.size()); ++b) { const auto L = m_NewPose.get(b).toMatrix(); m_PoseWorlds[b] = Bones[b].m_iParent < 0 ? L : m_PoseWorlds[Bones[b].m_iParent] * L; } }
@@ -1037,7 +1074,7 @@ namespace xlocomotion_editor
             if (m_S.m_Play == session::play::stopped) m_S.Start(session::play::paused);
             m_S.m_Play = session::play::paused; m_S.m_iInspect = -1;
             for (int k = 0; k < n; ++k) m_S.Step();
-            return std::format("tick {}: {} ({:.2f} s, exit {}{}{})", m_S.m_Trace.size(), m_S.StateName(m_S.m_RT.m_Active), m_S.m_RT.m_TimeInState, m_S.m_RT.m_bExitOpen ? "open" : "closed", m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : std::string{}, m_S.m_bInStep ? std::format(", clip from {:.2f} s (in step)", m_S.m_ClipOffset) : std::string{});
+            return std::format("tick {}: {} ({:.2f} s, exit {}{}{}{})", m_S.m_Trace.size(), m_S.StateName(m_S.m_RT.m_Active), m_S.m_RT.m_TimeInState, m_S.m_RT.m_bExitOpen ? "open" : "closed", m_S.m_RT.m_BlendLeft > 0 ? std::format(", switch blend {:.2f} s left", m_S.m_RT.m_BlendLeft) : std::string{}, m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : m_S.m_XFade.m_bActive ? std::format(", crossfading {:.2f} of {:.2f} s", m_S.m_XFade.m_Elapsed, m_S.m_XFade.m_Time) : std::string{}, m_S.m_bInStep ? std::format(", clip from {:.2f} s (in step)", m_S.m_ClipOffset) : std::string{});
         }
         case kind::trace:   return m_S.m_Trace.empty() ? "{}" : st::DecisionTraceJson(m_S.m_Table, m_S.m_Trace.back());
         case kind::rhythm:

@@ -53,6 +53,35 @@ namespace xlocomotion_desc
     , xproperty::settings::enum_item("Latch",  st::while_closed::latch)
     };
 
+    // How the switch INTO a state blends (R238): inertialization carries the previous motion on and fades it (works out of any pose);
+    // a crossfade mixes the previous clip, still playing, into the new one (very different poses: lying -> standing)
+    enum class blend_how : std::uint8_t { inertialize, crossfade };
+    static constexpr auto blend_how_v = std::array
+    { xproperty::settings::enum_item("Inertialize", blend_how::inertialize)
+    , xproperty::settings::enum_item("Crossfade",   blend_how::crossfade)
+    };
+    // When the switch into a state comes while the previous switch still blends (an interruption; Playables Animator's IgnoreCrossfade /
+    // WaitCrossfade): blend from what is shown, cut (no blend), or wait for the running blend to end
+    enum class on_interrupt : std::uint8_t { blend, cut, wait };
+    static constexpr auto on_interrupt_v = std::array
+    { xproperty::settings::enum_item("Blend", on_interrupt::blend)
+    , xproperty::settings::enum_item("Cut",   on_interrupt::cut)
+    , xproperty::settings::enum_item("Wait",  on_interrupt::wait)
+    };
+
+    // A Blend In exception: coming from this state, the blend takes this long (a landing from a fall settles faster)
+    struct blend_from
+    {
+        std::uint32_t   m_From = 0;             // a state's id
+        float           m_Time = 0.1f;
+        XPROPERTY_DEF
+        ( "BlendFrom", blend_from
+        , obj_member<"From", &blend_from::m_From, member_help<"Coming from this state">>
+        , obj_member<"Time", &blend_from::m_Time, member_help<"Seconds the blend takes instead of the state's Blend In">>
+        )
+    };
+    XPROPERTY_REG(blend_from)
+
     // An input: a value the subject's script returns each tick (a speed, an intent, a grounded flag, a door's angle)
     struct input
     {
@@ -125,6 +154,10 @@ namespace xlocomotion_desc
         bool                        m_bLoop = true;
         float                       m_BlendIn = 0.2f;       // seconds the switch into this state takes to settle (inertialization, R238)
         std::uint32_t               m_StartInStep = 0;      // a rhythm channel's id: the clip starts at the phase the previous clip had on it; 0 = at its start
+        blend_how                   m_BlendHow = blend_how::inertialize;
+        std::vector<blend_from>     m_BlendFrom;            // exceptions to BlendIn per state it comes from
+        on_interrupt                m_WhenInterrupting = on_interrupt::blend;
+        float BlendTime(std::uint32_t From) const noexcept { for (auto& E : m_BlendFrom) if (E.m_From == From) return E.m_Time; return m_BlendIn; }
         XPROPERTY_DEF
         ( "State", state
         , obj_member<"Id",          &state::m_Id, member_flags<flags::DONT_SHOW>>
@@ -143,6 +176,9 @@ namespace xlocomotion_desc
         , obj_member<"Loop",        &state::m_bLoop, member_help<"The clip repeats while the state is active">>
         , obj_member<"StartInStep", &state::m_StartInStep, member_help<"Where the clip starts when the state is entered: at its start, or in step with a rhythm channel (the same phase of that foot the previous clip had, so the stride carries on)">>
         , obj_member<"BlendIn",     &state::m_BlendIn, member_help<"Seconds the switch INTO this state takes to settle: the previous motion carries on and fades into this state's (inertialization). 0 = a cut">>
+        , obj_member<"BlendHow",    &state::m_BlendHow, member_enum_span<blend_how_v>, member_help<"Inertialize (default): the previous motion carries on and fades out, from any pose. Crossfade: the previous clip keeps playing and is mixed into this one (very different poses: lying -> standing)">>
+        , obj_member<"BlendFrom",   &state::m_BlendFrom, member_help<"Exceptions to Blend In: coming from these states the blend takes its own time (a landing from a fall, faster)">>
+        , obj_member<"WhenInterrupting", &state::m_WhenInterrupting, member_enum_span<on_interrupt_v>, member_help<"Entering this state while the previous switch still blends: Blend from what is shown, Cut (no blend), or Wait for that blend to end (Interrupted By states still break in)">>
         )
     };
     XPROPERTY_REG(state)
@@ -185,6 +221,7 @@ namespace xlocomotion_desc
                 auto& S = m_States[r];
                 st::state_def D{ S.m_Id, S.m_Name, int(m_States.size()) - r, {}, S.m_Exit, ExitMarkerId(S), S.m_Length, S.m_WhileClosed, S.m_BreakLock };
                 for (auto& C : S.m_Conditions) if (const int i = FindInput(C.m_Input); i >= 0) D.m_When.push_back({ i, C.m_Op, C.m_A, C.m_B });
+                D.m_bWaitBlend = S.m_WhenInterrupting == on_interrupt::wait;
                 T.m_States.push_back(std::move(D));
             }
             T.m_Initial = m_Initial ? m_Initial : (m_States.empty() ? 0 : m_States.front().m_Id); T.m_Fallback = m_Fallback;
