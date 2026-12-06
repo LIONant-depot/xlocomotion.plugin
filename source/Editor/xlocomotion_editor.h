@@ -504,10 +504,10 @@ namespace xlocomotion_editor
             Edit("Move state", [&](ld::descriptor& D) { auto S = D.m_States[From]; D.m_States.erase(D.m_States.begin() + From); D.m_States.insert(D.m_States.begin() + To, S); });
             m_Sel = { To };
         }
-        // A new input, shown as a column at At
-        void AddInput(int At) noexcept
+        // A new input: it goes to the Input Watch; the user then adds it to the table (R235)
+        void AddInput() noexcept
         {
-            Edit("Add input", [&](ld::descriptor& D) { ld::input I; I.m_Id = D.m_NextId++; I.m_Name = std::format("Input {}", I.m_Id); D.m_Inputs.push_back(I); D.m_Columns.insert(D.m_Columns.begin() + std::clamp(At, 0, int(D.m_Columns.size())), I.m_Id); });
+            Edit("Add input", [&](ld::descriptor& D) { ld::input I; I.m_Id = D.m_NextId++; I.m_Name = std::format("Input {}", I.m_Id); D.m_Inputs.push_back(I); });
             m_Sel.m_Input = int(Desc()->m_Inputs.size()) - 1; m_Sel.m_bHeader = true; m_Sel.m_bExit = false;
         }
         void DeleteInput(int i) noexcept
@@ -529,8 +529,7 @@ namespace xlocomotion_editor
             for (auto& In : pD->m_Inputs)
                 if (std::find(pD->m_Columns.begin(), pD->m_Columns.end(), In.m_Id) == pD->m_Columns.end())
                     if (ImGui::MenuItem(In.m_Name.c_str())) { ShowColumn(In.m_Id, At); return; }
-            if (pD->m_Columns.size() < pD->m_Inputs.size()) ImGui::Separator();
-            if (ImGui::MenuItem("New input")) AddInput(At);
+            if (pD->m_Columns.size() >= pD->m_Inputs.size()) ImGui::TextDisabled("Every input is in the table: add new ones in Input Watch");
         }
         // The columns: input indices of m_Columns (an id without its input is skipped)
         std::vector<int> Columns() const noexcept
@@ -593,7 +592,7 @@ namespace xlocomotion_editor
             }
             ImGui::TableSetColumnIndex(2 + nIn);
             if (ImGui::SmallButton("+##input")) ImGui::OpenPopup("##addcol");
-            if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Add column", "Test another input here: one not in the table yet, or a new one (a value a script function returns: a speed, an intent, a door's angle)" });
+            if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Add column", "Test another input of the Input Watch here (new inputs are made in the Input Watch)" });
             if (ImGui::BeginPopup("##addcol")) { AddColumnMenu(nIn); ImGui::EndPopup(); }
 
             for (int i = 0; i < int(pD->m_States.size()); ++i)
@@ -688,7 +687,19 @@ namespace xlocomotion_editor
                 if (ImGui::Checkbox("##ov", &bOv)) { m_Override[i] = bOv; if (bOv) m_OverrideValue[i] = In.m_Default; }
                 if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Override", "On: you set the value (this preview only, never saved). Off: the value the input's script returns" });
                 ImGui::TableSetColumnIndex(1);
+                const bool bInTable = std::find(pD->m_Columns.begin(), pD->m_Columns.end(), In.m_Id) != pD->m_Columns.end();
+                if (!bInTable) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
                 if (ImGui::Selectable(In.m_Name.c_str(), m_Sel.m_bHeader && m_Sel.m_Input == i)) { m_Sel.m_Input = i; m_Sel.m_bHeader = true; m_Sel.m_bExit = false; }
+                if (!bInTable) { ImGui::PopStyleColor(); if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Not in the table", "No state tests it yet. Right-click: Add to the table" }); }
+                if (ImGui::BeginPopupContextItem("##in"))
+                {
+                    bool bDone = false; const auto Id = In.m_Id;
+                    if (!bInTable && ImGui::MenuItem("Add to the table")) { ShowColumn(Id, int(pD->m_Columns.size())); bDone = true; }
+                    if (bInTable && ImGui::MenuItem("Remove from the table")) { HideColumn(Id); bDone = true; }
+                    if (!bDone && ImGui::MenuItem("Delete input")) { DeleteInput(i); bDone = true; }
+                    ImGui::EndPopup();
+                    if (bDone) { ImGui::PopID(); break; }
+                }
                 ImGui::TableSetColumnIndex(2);
                 if (m_Override[i])
                 {
@@ -712,6 +723,8 @@ namespace xlocomotion_editor
                 ImGui::PopID();
             }
             ImGui::EndTable();
+            if (ImGui::SmallButton("+ Input")) AddInput();
+            if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Add input", "A new input: a value a script function returns (a speed, an intent, a door's angle). Right-click it to add it to the table" });
         }
 
         //------------------------------------------------------------------------------------
