@@ -21,6 +21,7 @@
 #include "plugins/xgeom_skin.plugin/source/Editor/xgeom_skin_editor_preview.h"
 #include "dependencies/xstrtool/source/xstrtool.h"
 #include "plugins/xanim_package.plugin/source/xanim_package_descriptor.h"    // the package's clips (names and stable ids) for the clip picker
+#include "dependencies/xAnimation/source/blend/xanimation_inertialize.h"
 #include "../xlocomotion_descriptor.h"
 #include "../xlocomotion_xgpu_rsc_loader.h"
 #include "../xlocomotion_xgpu_rsc_loader.cpp"        // the resource loader: compiled once, in the host's translation unit (as xragdoll's)
@@ -118,6 +119,12 @@ namespace xlocomotion_editor
         xrsc::anim_package                          m_PackageRef;
         std::uint64_t                               m_Loaded[3] = {};
         std::vector<xmath::fmat4>                   m_PoseWorlds;
+        // the preview's blend: a state switch inertializes from the pose last shown (R238 step 1); run time in ticks drives it
+        xanimation::inertializer                    m_Inert;
+        xanimation::pose                            m_Shown[2], m_NewPose, m_NewPrev, m_NewPrev2;   // [0] the pose shown last, [1] the one before
+        std::uint32_t                               m_ShownState = 0;
+        std::uint64_t                               m_Ticks = 0, m_ShownTicks = 0;
+        int                                         m_nShown = 0;
         std::string                                 m_PreviewNote;
 
         // the run (one evaluator: xanimation::state, the same the game runs)
@@ -288,6 +295,17 @@ namespace xlocomotion_editor
             ImGui::EndCombo();
         }
 
+        // A clip's local pose at a time (the same frame / blend arithmetic as the package editor's ComputeAnimatedBoneWorlds)
+        static void SampleLocal(const xanim_package::anim_package& P, int c, float TimeSeconds, xanimation::pose& Out) noexcept
+        {
+            const auto& Clip = P.getClips()[c]; const int n = Clip.m_nFrames; Out.resize(int(P.m_nBones));
+            if (n <= 0) return;
+            const float F = TimeSeconds * Clip.m_FPS; int f0 = int(F), f1 = f0 + 1;
+            if (Clip.m_bLoop) { f0 = ((f0 % n) + n) % n; f1 = ((f1 % n) + n) % n; } else { f0 = std::clamp(f0, 0, n - 1); f1 = std::clamp(f1, 0, n - 1); }
+            const auto A = P.getClipFrame(c, f0), B = P.getClipFrame(c, f1); const float t = F - std::floor(F);
+            for (int i = 0; i < int(P.m_nBones); ++i) Out.set(i, xmath::transform3::fromBlend(A[i], B[i], t));
+        }
+
         void Step() noexcept
         {
             auto* pD = Desc(); if (!pD) return;
@@ -297,7 +315,7 @@ namespace xlocomotion_editor
             const std::uint32_t Before = m_RT.m_Active; const double T0 = m_RT.m_TimeInState;
             m_Snaps.push_back(m_Snap);
             m_Trace.push_back(m_RT.Decide(m_Table, m_Snap, m_Trace.size() + 1));
-            m_RT.Advance(m_Table, tick_dt_v);
+            m_RT.Advance(m_Table, tick_dt_v); ++m_Ticks;
             // the clip's events crossed this tick (state instance time on the clip's own clock); a named exit opens on its marker
             std::string Fired;
             if (m_RT.m_Active == Before)
@@ -851,8 +869,24 @@ namespace xlocomotion_editor
                     auto& Clip = pP->getClips()[c]; const double Len = Clip.m_FPS > 0 ? double(Clip.m_nFrames) / Clip.m_FPS : 0;
                     const int si = pD ? pD->FindState(Shows) : -1; const bool bLoop = si < 0 || pD->m_States[si].m_bLoop || m_Play == play::stopped;
                     const float Time = float(Len > 0 ? (bLoop ? std::fmod(T, Len) : std::min(T, Len)) : 0);
+                    // the state's local pose; a switch while running carries the previous motion on and fades it (inertialization)
+                    const bool bRunning = m_Play != play::stopped && m_iInspect < 0;
+                    const float Dt = float(double(m_Ticks - m_ShownTicks) * tick_dt_v);
+                    SampleLocal(*pP, c, Time, m_NewPose);
+                    if (!bRunning || m_nShown == 0 || m_Shown[0].count() != m_NewPose.count()) { m_Inert.m_bActive = false; m_nShown = 0; }
+                    else if (Shows != m_ShownState && Dt > 0)
+                    {
+                        const float Blend = si >= 0 ? pD->m_States[si].m_BlendIn : 0.2f;
+                        if (Blend > 0 && m_nShown >= 2) { SampleLocal(*pP, c, std::max(0.0f, Time - Dt), m_NewPrev); SampleLocal(*pP, c, std::max(0.0f, Time - 2 * Dt), m_NewPrev2); m_Inert.Start(m_Shown[0], m_Shown[1], m_NewPrev, m_NewPrev2, Dt, Blend * 0.25f); }     // the new source at the shown poses' instants
+                        else m_Inert.m_bActive = false;
+                    }
+                    if (bRunning && Dt > 0) m_Inert.Apply(m_NewPose, Dt);
+                    else if (bRunning && m_Inert.m_bActive) m_Inert.Apply(m_NewPose, 0);
+                    if (!bRunning || Dt > 0) { m_Shown[1] = m_Shown[0]; m_Shown[0] = m_NewPose; m_nShown = std::min(m_nShown + 1, 2); m_ShownTicks = m_Ticks; m_ShownState = Shows; }
+                    // to the model: one forward pass (parent before child)
+                    { auto Bones = pSkeleton->getBones(); m_PoseWorlds.resize(Bones.size());
+                      for (int b = 0; b < int(Bones.size()); ++b) { const auto L = m_NewPose.get(b).toMatrix(); m_PoseWorlds[b] = Bones[b].m_iParent < 0 ? L : m_PoseWorlds[Bones[b].m_iParent] * L; } }
                     // in place: the pose is centred on its bones' centroid (ground plane) so the subject stays in view whatever its clip travels
-                    xgpu::tools::editors::ComputeAnimatedBoneWorlds(*pSkeleton, *pP, c, Time, m_PoseWorlds);
                     if (!m_PoseWorlds.empty())
                     {
                         float X = 0, Z = 0; for (auto& M : m_PoseWorlds) { const auto q = M.TransformPosition(xmath::fvec3(0, 0, 0)); X += q.m_X; Z += q.m_Z; }
@@ -918,7 +952,7 @@ namespace xlocomotion_editor
             if (m_S.m_Play == session::play::stopped) m_S.Start(session::play::paused);
             m_S.m_Play = session::play::paused; m_S.m_iInspect = -1;
             for (int k = 0; k < n; ++k) m_S.Step();
-            return std::format("tick {}: {} ({:.2f} s, exit {})", m_S.m_Trace.size(), m_S.StateName(m_S.m_RT.m_Active), m_S.m_RT.m_TimeInState, m_S.m_RT.m_bExitOpen ? "open" : "closed");
+            return std::format("tick {}: {} ({:.2f} s, exit {}{})", m_S.m_Trace.size(), m_S.StateName(m_S.m_RT.m_Active), m_S.m_RT.m_TimeInState, m_S.m_RT.m_bExitOpen ? "open" : "closed", m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : std::string{});
         }
         case kind::trace:   return m_S.m_Trace.empty() ? "{}" : st::DecisionTraceJson(m_S.m_Table, m_S.m_Trace.back());
         case kind::stop:    m_S.Stop(); std::fill(m_S.m_Override.begin(), m_S.m_Override.end(), char(0)); return "stopped";

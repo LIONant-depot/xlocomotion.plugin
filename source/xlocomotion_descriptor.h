@@ -106,6 +106,7 @@ namespace xlocomotion_desc
         std::vector<std::uint32_t>  m_BreakLock;            // state ids that may interrupt while the exit is closed
         std::uint64_t               m_Clip = 0;             // the pose source: a clip of the package, by its stable id (xanim_package_desc::ClipId); blend trees, matching sets later
         bool                        m_bLoop = true;
+        float                       m_BlendIn = 0.2f;       // seconds the switch into this state takes to settle (inertialization, R238)
         XPROPERTY_DEF
         ( "State", state
         , obj_member<"Id",          &state::m_Id, member_flags<flags::DONT_SHOW>>
@@ -121,6 +122,7 @@ namespace xlocomotion_desc
                     , member_dynamic_flags<+[](const state& O) { xproperty::flags::type F{}; F.m_bDontShow = O.m_Exit == st::exit_kind::immediate; return F; }> >
         , obj_member<"Clip",        &state::m_Clip, member_help<"The clip of the package the state plays: pick it from the package's clips">>
         , obj_member<"Loop",        &state::m_bLoop, member_help<"The clip repeats while the state is active">>
+        , obj_member<"BlendIn",     &state::m_BlendIn, member_help<"Seconds the switch INTO this state takes to settle: the previous motion carries on and fades into this state's (inertialization). 0 = a cut">>
         )
     };
     XPROPERTY_REG(state)
