@@ -28,6 +28,7 @@ namespace xlocomotion_desc
     , xproperty::settings::enum_item("Int",     st::value_type::integer)
     , xproperty::settings::enum_item("Float",   st::value_type::number)
     , xproperty::settings::enum_item("Trigger", st::value_type::trigger)
+    , xproperty::settings::enum_item("Enum",    st::value_type::enumeration)
     };
     static constexpr auto op_v = std::array
     { xproperty::settings::enum_item("Any",          st::op::any)
@@ -40,6 +41,7 @@ namespace xlocomotion_desc
     , xproperty::settings::enum_item("Between",      st::op::between)
     , xproperty::settings::enum_item("Became true",  st::op::became_true)
     , xproperty::settings::enum_item("Became false", st::op::became_false)
+    , xproperty::settings::enum_item("Any of",       st::op::in_set)
     };
     static constexpr auto exit_v = std::array
     { xproperty::settings::enum_item("Immediately",      st::exit_kind::immediate)
@@ -60,6 +62,7 @@ namespace xlocomotion_desc
         float               m_Default = 0;      // its value before the script runs (and in the editor's preview)
         std::string         m_Unit;             // shown next to the value (m/s, deg); empty for a bool
         visual_script_ref   m_Function = {};    // the function that returns it
+        std::vector<std::string> m_Names;       // an Enum: its values' names (the value is the index)
         XPROPERTY_DEF
         ( "Input", input
         , obj_member<"Id",       &input::m_Id, member_flags<flags::DONT_SHOW>>
@@ -68,9 +71,45 @@ namespace xlocomotion_desc
         , obj_member<"Default",  &input::m_Default>
         , obj_member<"Unit",     &input::m_Unit>
         , obj_member<"Function", &input::m_Function>
+        , obj_member<"Names",    &input::m_Names, member_help<"An Enum's values, in order (the script returns the index)">
+                    , member_dynamic_flags<+[](const input& O) { xproperty::flags::type F{}; F.m_bDontShow = O.m_Type != st::value_type::enumeration; return F; }> >
         )
     };
     XPROPERTY_REG(input)
+
+    // An output: a value the active state sets (a max speed, a blend time, a door's motor force); the game reads it
+    struct output
+    {
+        std::uint32_t       m_Id = 0;
+        std::string         m_Name;
+        st::value_type      m_Type = st::value_type::number;
+        float               m_Default = 0;      // while the active state does not set it
+        std::string         m_Unit;
+        std::vector<std::string> m_Names;       // an Enum: its values' names
+        XPROPERTY_DEF
+        ( "Output", output
+        , obj_member<"Id",       &output::m_Id, member_flags<flags::DONT_SHOW>>
+        , obj_member<"Name",     &output::m_Name>
+        , obj_member<"Type",     &output::m_Type, member_enum_span<value_type_v>>
+        , obj_member<"Default",  &output::m_Default, member_help<"Its value while the active state does not set it">>
+        , obj_member<"Unit",     &output::m_Unit>
+        , obj_member<"Names",    &output::m_Names, member_help<"An Enum's values, in order">
+                    , member_dynamic_flags<+[](const output& O) { xproperty::flags::type F{}; F.m_bDontShow = O.m_Type != st::value_type::enumeration; return F; }> >
+        )
+    };
+    XPROPERTY_REG(output)
+
+    struct output_value
+    {
+        std::uint32_t   m_Output = 0;           // the output's id
+        float           m_Value = 0;
+        XPROPERTY_DEF
+        ( "OutputValue", output_value
+        , obj_member<"Output", &output_value::m_Output>
+        , obj_member<"Value",  &output_value::m_Value>
+        )
+    };
+    XPROPERTY_REG(output_value)
 
     // A condition: one input tested to true / false (a cell of the table)
     struct condition
@@ -93,6 +132,7 @@ namespace xlocomotion_desc
         std::uint32_t               m_Id = 0;
         std::string                 m_Name;
         std::vector<condition>      m_Conditions;           // all must hold
+        std::vector<output_value>   m_Outputs;              // the outputs it sets while active
         st::exit_kind               m_Exit = st::exit_kind::immediate;
         std::string                 m_ExitMarker;           // named: the marker (a timeline event) that opens the exit
         float                       m_Length = 0;           // at its end: seconds
@@ -105,11 +145,15 @@ namespace xlocomotion_desc
         , obj_member<"Id",          &state::m_Id, member_flags<flags::DONT_SHOW>>
         , obj_member<"Name",        &state::m_Name>
         , obj_member<"Conditions",  &state::m_Conditions, member_flags<flags::DONT_SHOW>>
+        , obj_member<"Outputs",     &state::m_Outputs, member_flags<flags::DONT_SHOW>>
         , obj_member<"Exit",        &state::m_Exit, member_enum_span<exit_v>, member_flags<flags::DONT_SHOW>>
         , obj_member<"ExitMarker",  &state::m_ExitMarker, member_flags<flags::DONT_SHOW>>
         , obj_member<"Length",      &state::m_Length, member_flags<flags::DONT_SHOW>>
         , obj_member<"RequestsWhileHeld", &state::m_WhileClosed, member_enum_span<while_closed_v>, member_help<"A state that wins while the exit is closed: Expire = asked again when it opens; Latch = kept and taken when it opens">>
         , obj_member<"BreakLock",   &state::m_BreakLock, member_flags<flags::DONT_SHOW>>
+        , obj_member<"InterruptedBy", +[](state&, bool, std::string&) {}, member_flags<flags::DONT_SAVE>     // (shown only: the editor draws the states' names; BreakLock holds them)
+                    , member_help<"States that may take over even while this one waits for its exit (a fall, a hit)">
+                    , member_dynamic_flags<+[](const state& O) { xproperty::flags::type F{}; F.m_bDontShow = O.m_Exit == st::exit_kind::immediate; return F; }> >
         , obj_member<"Clip",        &state::m_Clip, member_help<"The clip of the package the state plays (its name)">>
         , obj_member<"Loop",        &state::m_bLoop, member_help<"The clip repeats while the state is active">>
         )
@@ -139,17 +183,20 @@ namespace xlocomotion_desc
         }
 
         int FindInput(std::uint32_t Id) const noexcept { for (int i = 0; i < int(m_Inputs.size()); ++i) if (m_Inputs[i].m_Id == Id) return i; return -1; }
+        int FindOutput(std::uint32_t Id) const noexcept { for (int i = 0; i < int(m_Outputs.size()); ++i) if (m_Outputs[i].m_Id == Id) return i; return -1; }
         int FindState(std::uint32_t Id) const noexcept { for (int i = 0; i < int(m_States.size()); ++i) if (m_States[i].m_Id == Id) return i; return -1; }
 
         xanimation::state::table ToTable() const
         {
             st::table T;
             for (auto& I : m_Inputs) T.m_Inputs.push_back({ I.m_Id, I.m_Name, I.m_Type, I.m_Default });
+            for (auto& O : m_Outputs) T.m_Outputs.push_back({ O.m_Id, O.m_Name, O.m_Type, O.m_Default });
             for (int r = 0; r < int(m_States.size()); ++r)         // the row order is the priority: the top row wins
             {
                 auto& S = m_States[r];
                 st::state_def D{ S.m_Id, S.m_Name, int(m_States.size()) - r, {}, S.m_Exit, MarkerId(S.m_ExitMarker), S.m_Length, S.m_WhileClosed, S.m_BreakLock };
                 for (auto& C : S.m_Conditions) if (const int i = FindInput(C.m_Input); i >= 0) D.m_When.push_back({ i, C.m_Op, C.m_A, C.m_B });
+                for (auto& O : S.m_Outputs) if (const int i = FindOutput(O.m_Output); i >= 0) D.m_Out.push_back({ i, O.m_Value });
                 T.m_States.push_back(std::move(D));
             }
             T.m_Initial = m_Initial ? m_Initial : (m_States.empty() ? 0 : m_States.front().m_Id); T.m_Fallback = m_Fallback;
@@ -162,6 +209,7 @@ namespace xlocomotion_desc
         anim_package_ref            m_Package   = {};
         // the decision table (people edit it in the editor's Conditions panel; the property view hides it)
         std::vector<input>          m_Inputs;
+        std::vector<output>         m_Outputs;
         std::vector<state>          m_States;
         std::uint32_t               m_Initial   = 0;
         std::uint32_t               m_Fallback  = 0;
@@ -177,6 +225,7 @@ namespace xlocomotion_desc
         , obj_member<"Preview",    &descriptor::m_Preview,  member_help<"The mesh shown in the editor's preview">>
         , obj_member<"Package",    &descriptor::m_Package,  member_help<"The animation package the states' clips come from">>
         , obj_member<"Inputs",     &descriptor::m_Inputs,   member_flags<flags::DONT_SHOW>>
+        , obj_member<"Outputs",    &descriptor::m_Outputs,  member_flags<flags::DONT_SHOW>>
         , obj_member<"States",     &descriptor::m_States,   member_flags<flags::DONT_SHOW>>
         , obj_member<"Initial",    &descriptor::m_Initial,  member_flags<flags::DONT_SHOW>>
         , obj_member<"Fallback",   &descriptor::m_Fallback, member_flags<flags::DONT_SHOW>>
