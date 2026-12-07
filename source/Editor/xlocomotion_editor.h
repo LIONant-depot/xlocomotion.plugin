@@ -398,6 +398,7 @@ namespace xlocomotion_editor
             if (m_Level && (pD->FindState(m_Level) < 0 || pD->m_States[std::size_t(pD->FindState(m_Level))].m_Pose != ld::pose_kind::sub_states)) OpenLevel(0);
             if (m_Sel.m_Row >= int(pD->m_States.size()) || (m_Sel.m_Row >= 0 && pD->m_States[std::size_t(m_Sel.m_Row)].m_Parent != m_Level)) { const auto R = pD->Rows(m_Level); m_Sel = { R.empty() ? -1 : R.front() }; }
             if (m_Sel.m_Input >= int(pD->m_Inputs.size())) m_Sel.m_Input = -1, m_Sel.m_bHeader = false;
+            FollowStatePaths();
         }
 
         xanim_package::anim_package* Package() noexcept { return m_PackageRef.empty() ? nullptr : xresource::g_Mgr.getResource(m_PackageRef); }
@@ -1356,6 +1357,41 @@ namespace xlocomotion_editor
                 F.m_System.m_When = std::format("C.{}(XLOCO_INPUT({}))", E == script_event::enter ? "Entered" : E == script_event::exit ? "Exited" : "IsIn", Path);
                 StubWritingInput(F, In, pType, In.m_Default);
                 V.m_Functions.push_back(std::move(F));
+                return {};
+            });
+        }
+        // A state renamed or moved into another sub-state: its functions follow it - their For and their System's When name the state's path,
+        // and the script finds a state's function by it. Looked at when the states' names or parents changed (an undo too: it moves them back)
+        std::uint64_t m_PathsHash = 0; std::unordered_map<std::uint32_t, std::string> m_PathsSeen;
+        void FollowStatePaths() noexcept
+        {
+            auto* pD = Desc(); if (!pD) return;
+            std::uint64_t H = 1469598103934665603ull; const auto Mix = [&](std::uint64_t V) { H = (H ^ V) * 1099511628211ull; };
+            for (auto& S : pD->m_States) { Mix(S.m_Id); Mix(S.m_Parent); Mix(std::hash<std::string>{}(S.m_Name)); }
+            if (H == m_PathsHash) return;
+            m_PathsHash = H;
+            std::unordered_map<std::uint32_t, std::string> Now; for (auto& S : pD->m_States) Now[S.m_Id] = StatePath(S.m_Id);
+            std::unordered_map<std::string, std::string> Moved;     // old path -> new
+            for (auto& [Id, P] : Now) if (auto it = m_PathsSeen.find(Id); it != m_PathsSeen.end() && it->second != P) Moved[it->second] = P;
+            m_PathsSeen = std::move(Now);
+            if (Moved.empty() || pD->m_Script.empty()) return;
+            const auto Target = [&](const std::string& For) { const auto s = For.rfind(' '); return s == std::string::npos ? Moved.end() : Moved.find(For.substr(0, s)); };
+            const auto* pS = Script(); if (!pS) return;
+            bool bAny = false; for (std::size_t k = 0; k < pS->FunctionCount(); ++k) bAny |= Target(pS->Entry(k).m_For) != Moved.end();
+            if (!bAny) return;
+            m_ScriptNote = EditScript([&](xvisual_script::descriptor& V) -> std::string
+            {
+                for (std::size_t k = 0; k < V.FunctionCount(); ++k)
+                {
+                    auto E = V.Entry(k); const auto it = Target(E.m_For); if (it == Moved.end()) continue;
+                    const auto Leaf = [](const std::string& P) { return P.substr(P.rfind('/') + 1); };      // (npos + 1 = 0: the whole path)
+                    const auto Ev = E.m_For.substr(E.m_For.rfind(' '));                                       // " OnEnter"
+                    const auto Old = "XLOCO_INPUT(" + it->first + ")", New = "XLOCO_INPUT(" + it->second + ")";
+                    if (const auto p = E.m_System.m_When.find(Old); p != std::string::npos) E.m_System.m_When.replace(p, Old.size(), New);
+                    if (E.m_System.m_Name == "Loco " + Leaf(it->first) + Ev) E.m_System.m_Name = "Loco " + Leaf(it->second) + Ev;
+                    E.m_For = it->second + Ev;
+                    V.SetEntry(k, E);
+                }
                 return {};
             });
         }
