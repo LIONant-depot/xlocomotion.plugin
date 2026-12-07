@@ -189,6 +189,7 @@ namespace xlocomotion_desc
         float                       m_AxisSmoothing = 0.15f;    // a blend space: seconds its sample takes to follow the inputs (95 %); 0: at once
         std::uint32_t               m_SubInitial = 0, m_SubFallback = 0;    // sub-states: the child table's start and fallback states (0: its top row / none)
         std::vector<std::uint32_t>  m_SubColumns;           // sub-states: the inputs its table shows as columns (the same inputs; its own subset)
+        visual_script_ref           m_OnEnter = {}, m_OnExit = {}, m_OnUpdate = {};     // its scripts (R233, R239): Systems on the Locomotion run when the event fired
         float BlendTime(std::uint32_t From) const noexcept { for (auto& E : m_BlendFrom) if (E.m_From == From) return E.m_Time; return m_BlendIn; }
         XPROPERTY_DEF
         ( "State", state
@@ -229,6 +230,9 @@ namespace xlocomotion_desc
         , obj_member<"BlendIn",     &state::m_BlendIn, member_help<"Seconds the switch INTO this state takes to settle: the previous motion carries on and fades into this state's (inertialization). 0 = a cut">>
         , obj_member<"BlendHow",    &state::m_BlendHow, member_enum_span<blend_how_v>, member_help<"Inertialize (default): the previous motion carries on and fades out, from any pose. Crossfade: the previous clip keeps playing and is mixed into this one (very different poses: lying -> standing)">>
         , obj_member<"BlendFrom",   &state::m_BlendFrom, member_help<"Exceptions to Blend In: coming from these states the blend takes its own time (a landing from a fall, faster)">>
+        , obj_member<"OnEnter",     &state::m_OnEnter, member_help<"A visual script the game runs when the table switches INTO this state (a parent's before its child's): a System on the Locomotion that writes its inputs (e.g. clears a Jump trigger). The editor's preview lists the events, it does not run scripts">>
+        , obj_member<"OnExit",      &state::m_OnExit, member_help<"A visual script the game runs when the table switches OUT of this state (on the decision, not at the blend's end; a child's before its parent's)">>
+        , obj_member<"OnUpdate",    &state::m_OnUpdate, member_help<"A visual script the game runs every frame this state is active (a parent's while any of its children is)">>
         , obj_member<"WhenInterrupting", &state::m_WhenInterrupting, member_enum_span<on_interrupt_v>, member_help<"Entering this state while the previous switch still blends: Blend from what is shown, Cut (no blend), or Wait for that blend to end (Interrupted By states still break in)">>
         )
     };

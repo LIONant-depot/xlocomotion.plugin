@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace xlocomotion
 {
@@ -24,6 +26,19 @@ namespace xlocomotion
     //   exitstep <state id> <bone>  (a named exit at that channel's touch-down)
     // The table nests sub-states (xanimation::state "sub" / "end"); a sub-state's play line names no clip (its active child plays).
     inline constexpr const char* states_file_v = "states.txt";
+
+    // The state events of a switch from path Before to path After (R233, R239), a line each as the Locomotion component publishes them:
+    // the left levels exit, deepest first, then the entered ones enter, outermost first ("" Before: every level enters)
+    inline std::string StateEvents(std::string_view Before, std::string_view After)
+    {
+        const auto Split = [](std::string_view P) { std::vector<std::string_view> V; for (std::size_t a = 0; !P.empty() && a <= P.size();) { auto b = P.find('/', a); if (b == std::string_view::npos) b = P.size(); V.push_back(P.substr(0, b)); a = b + 1; } return V; };
+        const auto B = Split(Before), F = Split(After);
+        std::size_t c = 0; while (c < B.size() && c < F.size() && B[c] == F[c]) ++c;
+        std::string E;
+        for (std::size_t k = B.size(); k-- > c;) { E += "Exit "; E += B[k]; E += '\n'; }
+        for (std::size_t k = c; k < F.size(); ++k) { E += "Enter "; E += F[k]; E += '\n'; }
+        return E;
+    }
     struct space_point { float m_X = 0, m_Y = 0; std::string m_Clip; };
     struct state_play
     {

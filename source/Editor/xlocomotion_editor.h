@@ -112,7 +112,7 @@ namespace xlocomotion_editor
     // The preview run, driven from the console (tests, the AI): queries, never undoable, never dirty the resource
     struct run_cmd : xundo::query_command_base
     {
-        enum class kind { input, step, trace, restart, select, stop, rhythm, exit, timeline, open, add, del, blend, newinput, function };
+        enum class kind { input, step, trace, restart, select, stop, rhythm, exit, timeline, open, add, del, blend, newinput, function, script };
         session& m_S; kind m_Kind; const char* m_pHelp;
         xcmdline::parser::handle m_hA, m_hB, m_hC, m_hD, m_hE, m_hF;
         run_cmd(xundo::system& System, session& S, kind K, const char* pName, const char* pHelp) noexcept
@@ -133,6 +133,7 @@ namespace xlocomotion_editor
             if (m_Kind == kind::blend) { m_hA = m_Parser.addOption("State", "A blend space state", true, 1); m_hB = m_Parser.addOption("AxisX", "The input on its X axis", false, 1); m_hC = m_Parser.addOption("AxisY", "The input on its Y axis ('none': a line)", false, 1);
                                          m_hD = m_Parser.addOption("Add", "A clip at a point: \"Walk_Left -1 0\"", false, 1); m_hE = m_Parser.addOption("Clear", "1: no points", false, 1); }
             if (m_Kind == kind::function) { m_hA = m_Parser.addOption("Input", "The input's name", true, 1); m_hB = m_Parser.addOption("Do", "new: give it a function (a stub returning its Default, a System writing it in the game) | open: open it in Visual Scripting; none: say which it has", false, 1); }
+            if (m_Kind == kind::script) { m_hA = m_Parser.addOption("State", "The state's name", true, 1); m_hB = m_Parser.addOption("Event", "Enter | Exit | Update", true, 1); m_hC = m_Parser.addOption("Do", "new: give it a script (a System on the Locomotion, run when the event fired) | open: open it in Visual Scripting; none: say which it has", false, 1); m_hD = m_Parser.addOption("Writes", "With -Do new: the input the stub writes back to its Default (default: the first trigger or bool)", false, 1); }
             if (m_Kind == kind::newinput) { m_hA = m_Parser.addOption("Name", "The new input's name", true, 1); m_hB = m_Parser.addOption("Type", "Float (default) | Bool | Int", false, 1); }
         }
         std::string Query() noexcept override;
@@ -156,6 +157,7 @@ namespace xlocomotion_editor
         run_cmd m_CmdDel    { m_Undo, *this, run_cmd::kind::del,     "LocoDelete",  "Deletes a state and the states inside it (an undoable edit). Usage: LocoDelete -State Walk" };
         run_cmd m_CmdBlend  { m_Undo, *this, run_cmd::kind::blend,   "LocoBlend",   "A blend space state: sets its axes / adds clips at points (undoable), then lists its points and their weights at the Input Watch values. Usage: LocoBlend -State Walk [-AxisX DirX] [-AxisY DirZ] [-Add \"Walk_Left -1 0\"] [-Clear 1]" };
         run_cmd m_CmdFunc   { m_Undo, *this, run_cmd::kind::function, "LocoFunction", "An input's visual-script function: its name, or -Do new (a stub returning its Default whose System writes it into the Locomotion component in the game) / -Do open. Usage: LocoFunction -Input Speed [-Do new|open]" };
+        run_cmd m_CmdScript { m_Undo, *this, run_cmd::kind::script,  "LocoScript",  "A state's script for an event (R233): its name and when it runs, or -Do new (a System on the Locomotion run when the event fired; the stub writes one input back to its Default) / -Do open. Usage: LocoScript -State Jump -Event Enter [-Do new|open]" };
         run_cmd m_CmdNewIn  { m_Undo, *this, run_cmd::kind::newinput, "LocoNewInput", "Adds an input (an undoable edit; it shows in Input Watch). Usage: LocoNewInput -Name DirX [-Type Float|Bool|Int]" };
 
         // the preview (the Skin editor's runtime, reused)
@@ -247,6 +249,9 @@ namespace xlocomotion_editor
                 else if (Path.ends_with("BlendSpace")) { bHandled = true; BlendSpaceField(); }
                 else if (Path.ends_with("SubStates")) { bHandled = true; SubStatesField(); }
                 else if (Path.ends_with("Function")) { bHandled = true; FunctionField(); }
+                else if (Path.ends_with("OnEnter")) { bHandled = true; ScriptField(script_event::enter); }
+                else if (Path.ends_with("OnExit")) { bHandled = true; ScriptField(script_event::exit); }
+                else if (Path.ends_with("OnUpdate")) { bHandled = true; ScriptField(script_event::update); }
             };
             m_LocalInspector.m_Inspector.m_OnCustomRenderReplaceValue.Register(m_OnLocalCustom);
             m_OnDescCustom = [this](xproperty::inspector& I, const xproperty::type::object& O, void* p, std::string_view Path, const xproperty::any& V, bool& bHandled)
@@ -1139,17 +1144,22 @@ namespace xlocomotion_editor
         //------------------------------------------------------------------------------------
         std::string m_FunctionNote;
         // The function's resource name and its descriptor file ("" when the library does not have it)
-        std::pair<std::string, std::wstring> FunctionInfo(const ld::input& In) noexcept
+        std::pair<std::string, std::wstring> FunctionInfo(const ld::input& In) noexcept { return ScriptInfo(In.m_Function); }
+        std::pair<std::string, std::wstring> ScriptInfo(const ld::visual_script_ref& Ref) noexcept
         {
-            std::pair<std::string, std::wstring> R; if (In.m_Function.empty()) return R;
-            xresource::full_guid G; G.m_Instance = In.m_Function.m_Instance; G.m_Type = In.m_Function.m_Type;
+            std::pair<std::string, std::wstring> R; if (Ref.empty()) return R;
+            xresource::full_guid G; G.m_Instance = Ref.m_Instance; G.m_Type = Ref.m_Type;
             xresource_editor::g_LibMgr.getNodeInfo(m_Document.m_LibraryGuid, G, [&](xresource_editor::library_db::info_node& N) { R.first = N.m_Info.m_Name; R.second = (std::filesystem::path(N.m_Path).parent_path() / L"Descriptor.txt").wstring(); });
             return R;
         }
         std::string OpenFunction(int i) noexcept
         {
             auto* pD = Desc(); if (!pD || i < 0 || i >= int(pD->m_Inputs.size()) || pD->m_Inputs[std::size_t(i)].m_Function.empty()) return "the input has no function";
-            const auto& F = pD->m_Inputs[std::size_t(i)].m_Function;
+            return OpenScript(pD->m_Inputs[std::size_t(i)].m_Function);
+        }
+        std::string OpenScript(const ld::visual_script_ref& F) noexcept
+        {
+            if (F.empty()) return "no script";
             xresource::full_guid G; G.m_Instance = F.m_Instance; G.m_Type = F.m_Type;
             auto* pHost = xeditor::host::current(); auto* pEditors = pHost ? pHost->find<xeditor::open_resource_editors>() : nullptr;
             if (!pEditors) return "no editor host";
@@ -1165,32 +1175,113 @@ namespace xlocomotion_editor
             if (!In.m_Function.empty()) return "the input has a function already";
             if (In.m_Type == st::value_type::enumeration || In.m_Type == st::value_type::trigger) return "ponytail: a function stub for Bool, Int and Float inputs only";
             const char* pType = In.m_Type == st::value_type::boolean ? "bool" : In.m_Type == st::value_type::integer ? "int" : "float";
+            xresource::instance_guid G; xvisual_script::descriptor V;
+            if (auto E = NewScript(In.m_Name, "", In.m_Name + " (input)", V, G); !E.empty()) return E;
+            V.m_System.m_Name = "Loco " + In.m_Name;
+            StubWritingInput(V, In, pType, In.m_Default);
+            if (auto E = WriteScript(V, G); !E.empty()) return E;
+            Edit("New input function", [&](ld::descriptor& D) { D.m_Inputs[std::size_t(i)].m_Function.m_Instance = G; });
+            return {};
+        }
+        // A new VisualScript next to the Locomotion: the resource (named RscName) and a descriptor bound as a System on the Locomotion
+        // component; the caller fills the graph, then WriteScript. FnName from Base + Suffix (unique: the generated headers share one folder)
+        std::string NewScript(const std::string& Base, const char* pSuffix, const std::string& RscName, xvisual_script::descriptor& V, xresource::instance_guid& Out) noexcept
+        {
             xresource::full_guid G; G.m_Instance = xresource::instance_guid::GenerateGUIDCopy(); G.m_Type = xvisual_script::type_guid_v;
-            std::string Id; for (char c : In.m_Name) if (std::isalnum(static_cast<unsigned char>(c))) Id += c;
-            if (Id.empty() || std::isdigit(static_cast<unsigned char>(Id[0]))) Id = "Input" + Id;
-            const auto FnName = std::format("Loco{}_{:04X}", Id, (G.m_Instance.m_Value >> 1) & 0xFFFF);      // (unique: the generated headers share one folder)
-
+            std::string Id; for (char c : Base) if (std::isalnum(static_cast<unsigned char>(c))) Id += c;
+            if (Id.empty() || std::isdigit(static_cast<unsigned char>(Id[0]))) Id = "Loco" + Id;
             xresource::full_guid Parent{};
             xresource_editor::g_LibMgr.getInfo(m_Document.m_LibraryGuid, m_Document.m_Guid, [&](const xresource_pipeline::info& I) { if (!I.m_RscLinks.empty()) Parent = I.m_RscLinks.front(); });
-            xresource_editor::commands::CreateOrRestoreAsset(m_Document.m_LibraryGuid, G, Parent, In.m_Name + " (input)");
-            ld::input Tmp = In; Tmp.m_Function.m_Instance = G.m_Instance;
-            const auto Path = FunctionInfo(Tmp).second; if (Path.empty()) return "the function could not be made";
-
-            xvisual_script::descriptor V;
-            V.m_Name = FnName; V.m_Namespace = "xvs_generated";
+            xresource_editor::commands::CreateOrRestoreAsset(m_Document.m_LibraryGuid, G, Parent, RscName);
+            V = {}; V.m_Name = std::format("Loco{}{}_{:04X}", Id, pSuffix, (G.m_Instance.m_Value >> 1) & 0xFFFF); V.m_Namespace = "xvs_generated";
+            V.m_System.m_Guid = xresource::instance_guid::GenerateGUIDCopy().m_Value;
+            V.m_System.m_Component = "xlioncore::locomotion"; V.m_System.m_Include = "dependencies/xLIONCore/src/transform/xlioncore_locomotion.h"; V.m_System.m_ComponentName = "Locomotion";
+            Out = G.m_Instance;
+            return {};
+        }
+        // The stub graph: one constant (Value) written into the input In of the Locomotion component
+        void StubWritingInput(xvisual_script::descriptor& V, const ld::input& In, const char* pType, float Value) noexcept
+        {
             V.m_Out = { { "Value", pType } };
-            const std::string Lit = In.m_Type == st::value_type::boolean ? (In.m_Default != 0 ? "true" : "false") : In.m_Type == st::value_type::integer ? std::to_string(int(In.m_Default)) : std::format("{:g}", In.m_Default);
+            const std::string Lit = In.m_Type == st::value_type::boolean ? (Value != 0 ? "true" : "false") : In.m_Type == st::value_type::integer ? std::to_string(int(Value)) : std::format("{:g}", Value);
             V.m_Nodes.push_back({ 1, "Default", xvisual_script::op_const_v, 1, 0, 0, {}, pType, Lit, {}, {}, {}, 0, 0 });
             V.m_Result = { { "Value", 1, "Value" } };
-            V.m_System.m_Name = "Loco " + In.m_Name; V.m_System.m_Guid = xresource::instance_guid::GenerateGUIDCopy().m_Value;
-            V.m_System.m_Component = "xlioncore::locomotion"; V.m_System.m_Include = "dependencies/xLIONCore/src/transform/xlioncore_locomotion.h"; V.m_System.m_ComponentName = "Locomotion";
             V.m_System.m_Out = { { "Value", std::format("In(XLOCO_INPUT({}))", In.m_Name), pType == std::string("float") ? "" : "float", "" } };
+        }
+        std::string WriteScript(xvisual_script::descriptor& V, xresource::instance_guid G) noexcept
+        {
+            ld::visual_script_ref Ref; Ref.m_Instance = G;
+            const auto Path = ScriptInfo(Ref).second; if (Path.empty()) return "the script could not be made";
             xproperty::settings::context C;
-            if (auto Err = V.Serialize(false, Path, C); Err) return "the function's descriptor could not be written";
-            { xvisual_script::descriptor Back; xproperty::settings::context C2; if (auto Err = Back.Serialize(true, Path, C2); Err || Back.m_System.m_Out.empty()) return "the function's descriptor does not read back"; }
-            xresource_editor::g_LibMgr.MakeDescriptorDirty(m_Document.m_LibraryGuid, G);
-            Edit("New input function", [&](ld::descriptor& D) { D.m_Inputs[std::size_t(i)].m_Function.m_Instance = G.m_Instance; });
+            if (auto Err = V.Serialize(false, Path, C); Err) return "the script's descriptor could not be written";
+            { xvisual_script::descriptor Back; xproperty::settings::context C2; if (auto Err = Back.Serialize(true, Path, C2); Err || Back.m_System.m_Out.empty()) return "the script's descriptor does not read back"; }
+            xresource::full_guid F; F.m_Instance = G; F.m_Type = xvisual_script::type_guid_v;
+            xresource_editor::g_LibMgr.MakeDescriptorDirty(m_Document.m_LibraryGuid, F);
             return {};
+        }
+
+        //------------------------------------------------------------------------------------
+        // A state's scripts (R233, R239): OnEnter / OnExit / OnUpdate are visual scripts run in the game as Systems on the Locomotion
+        // component, gated by When on the events the Locomotion States publish there (C.Entered / C.Exited / C.IsIn of the state's path)
+        //------------------------------------------------------------------------------------
+        enum class script_event { enter, exit, update };
+        static constexpr const char* ScriptEventName(script_event E) noexcept { return E == script_event::enter ? "OnEnter" : E == script_event::exit ? "OnExit" : "OnUpdate"; }
+        static ld::visual_script_ref& ScriptOf(ld::state& S, script_event E) noexcept { return E == script_event::enter ? S.m_OnEnter : E == script_event::exit ? S.m_OnExit : S.m_OnUpdate; }
+        std::string StatePath(std::uint32_t Id) noexcept      // the state's path from the top table (Ground/Move/Run), as the game's events name it
+        {
+            auto* pD = Desc(); std::string P; if (!pD) return P;
+            for (int Guard = 0; Id && Guard < 64; ++Guard)
+            {
+                const ld::state* pS = nullptr; for (auto& S : pD->m_States) if (S.m_Id == Id) pS = &S;
+                if (!pS) break; P = P.empty() ? pS->m_Name : pS->m_Name + "/" + P; Id = pS->m_Parent;
+            }
+            return P;
+        }
+        // which input a new state script writes (the stub): the first trigger or bool (a request to consume), else the first input
+        int StubInput(const ld::descriptor& D) const noexcept
+        {
+            for (int k = 0; k < int(D.m_Inputs.size()); ++k) if (D.m_Inputs[std::size_t(k)].m_Type == st::value_type::trigger || D.m_Inputs[std::size_t(k)].m_Type == st::value_type::boolean) return k;
+            return D.m_Inputs.empty() ? -1 : 0;
+        }
+        std::string NewStateScript(int r, script_event E, int Writes = -1) noexcept     // Writes: the input the stub writes (-1: StubInput)
+        {
+            auto* pD = Desc(); if (!pD || r < 0 || r >= int(pD->m_States.size())) return "no such state";
+            auto S = pD->m_States[std::size_t(r)];
+            if (!ScriptOf(S, E).empty()) return std::format("the state has an {} script already", ScriptEventName(E));
+            const int i = Writes >= 0 ? Writes : StubInput(*pD); if (i < 0) return "the table has no input for a script to write (add one in Input Watch)";
+            const auto In = pD->m_Inputs[std::size_t(i)];
+            const char* pType = In.m_Type == st::value_type::boolean ? "bool" : In.m_Type == st::value_type::integer ? "int" : "float";
+            const auto Path = StatePath(S.m_Id);
+            xresource::instance_guid G; xvisual_script::descriptor V;
+            if (auto Er = NewScript(S.m_Name, ScriptEventName(E), std::format("{} {}", S.m_Name, ScriptEventName(E)), V, G); !Er.empty()) return Er;
+            V.m_System.m_Name = std::format("Loco {} {}", S.m_Name, ScriptEventName(E));
+            V.m_System.m_When = std::format("C.{}(XLOCO_INPUT({}))", E == script_event::enter ? "Entered" : E == script_event::exit ? "Exited" : "IsIn", Path);
+            StubWritingInput(V, In, pType, In.m_Default);
+            if (auto Er = WriteScript(V, G); !Er.empty()) return Er;
+            Edit(E == script_event::enter ? "New OnEnter script" : E == script_event::exit ? "New OnExit script" : "New OnUpdate script", [&](ld::descriptor& D) { ScriptOf(D.m_States[std::size_t(r)], E).m_Instance = G; });
+            return {};
+        }
+        std::string m_ScriptNote;
+        void ScriptField(script_event E) noexcept
+        {
+            auto* pD = Desc(); if (!pD || m_Sel.m_Row < 0 || m_Sel.m_Row >= int(pD->m_States.size())) return;
+            const int r = m_Sel.m_Row; auto S = pD->m_States[std::size_t(r)];
+            const auto& Ref = ScriptOf(S, E);
+            ImGui::PushID(int(E));
+            if (Ref.empty())
+            {
+                if (ImGui::Button("New script", ImVec2(-1, 0))) m_ScriptNote = NewStateScript(r, E);
+                if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "New script", std::format("A visual script the game runs {} {}: a System on the Locomotion component. The stub sets an input back to its Default (a trigger consumed); edit it in Visual Scripting", E == script_event::enter ? "when the table switches into" : E == script_event::exit ? "when the table switches out of" : "every frame in", S.m_Name) });
+            }
+            else
+            {
+                const auto [Name, Path] = ScriptInfo(Ref);
+                if (Path.empty()) ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.42f, 1.0f), "(a script the library no longer has)");
+                else if (ImGui::Button(std::format("Open: {}", Name).c_str(), ImVec2(-1, 0))) m_ScriptNote = OpenScript(Ref);
+                if (ImGui::IsItemHovered()) xeditor::hint::Draw({ ScriptEventName(E), "The game runs it when the event fires (Debug and LocoStep list the events); the preview does not run scripts" });
+            }
+            ImGui::PopID();
+            if (!m_ScriptNote.empty() && E == script_event::update) ImGui::TextWrapped("%s", m_ScriptNote.c_str());
         }
         void FunctionField() noexcept
         {
@@ -1586,7 +1677,13 @@ namespace xlocomotion_editor
             m_S.m_Play = session::play::paused; m_S.m_iInspect = -1;
             for (int k = 0; k < n; ++k) m_S.Step();
             const auto& L = m_S.LeafRT();
-            return std::format("tick {}: {} ({:.2f} s, exit {}{}{}{}{})", m_S.m_Trace.size(), m_S.PathText(m_S.PathIds()), L.m_TimeInState, m_S.m_RT.ExitOpen(0) ? "open" : "closed", m_S.BlendWords(m_S.m_RT.Leaf()), L.m_BlendLeft > 0 ? std::format(", switch blend {:.2f} s left", L.m_BlendLeft) : std::string{}, m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : m_S.m_XFade.m_bActive ? std::format(", crossfading {:.2f} of {:.2f} s", m_S.m_XFade.m_Elapsed, m_S.m_XFade.m_Time) : std::string{}, m_S.m_bInStep ? std::format(", clip from {:.2f} s (in step)", m_S.m_ClipOffset) : m_S.m_MatchError >= 0 ? std::format(", clip from {:.2f} s (pose matched, {:.1f} cm off)", m_S.m_ClipOffset, m_S.m_MatchError * 100) : std::string{});
+            std::string Ev;     // the state events these ticks fired (the game's Locomotion component publishes the same; scripts run on them)
+            for (std::size_t t = m_S.m_Paths.size() >= std::size_t(n) ? m_S.m_Paths.size() - std::size_t(n) : 0; t < m_S.m_Paths.size(); ++t)
+            {
+                const auto E = xlocomotion::StateEvents(t ? m_S.PathText(m_S.m_Paths[t - 1]) : std::string{}, m_S.PathText(m_S.m_Paths[t]));
+                for (std::size_t a = 0; a < E.size();) { auto b = E.find('\n', a); Ev += (Ev.empty() ? "; events: " : ", ") + E.substr(a, b - a); a = b + 1; }
+            }
+            return std::format("tick {}: {} ({:.2f} s, exit {}{}{}{}{})", m_S.m_Trace.size(), m_S.PathText(m_S.PathIds()), L.m_TimeInState, m_S.m_RT.ExitOpen(0) ? "open" : "closed", m_S.BlendWords(m_S.m_RT.Leaf()), L.m_BlendLeft > 0 ? std::format(", switch blend {:.2f} s left", L.m_BlendLeft) : std::string{}, m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : m_S.m_XFade.m_bActive ? std::format(", crossfading {:.2f} of {:.2f} s", m_S.m_XFade.m_Elapsed, m_S.m_XFade.m_Time) : std::string{}, m_S.m_bInStep ? std::format(", clip from {:.2f} s (in step)", m_S.m_ClipOffset) : m_S.m_MatchError >= 0 ? std::format(", clip from {:.2f} s (pose matched, {:.1f} cm off)", m_S.m_ClipOffset, m_S.m_MatchError * 100) : std::string{}) + Ev;
         }
         case kind::trace:
         {   // the top table's decision (as before), its path, and every level's decision (each against its own table)
@@ -1756,6 +1853,22 @@ namespace xlocomotion_editor
             if (In.m_Function.empty()) return A + ": no function (its Default)";
             const auto [Name, Path] = m_S.FunctionInfo(In);
             return std::format("{}: function {:016X} {}{}", A, In.m_Function.m_Instance.m_Value, Name, B == "open" ? " (opened)" : "");
+        }
+        case kind::script:
+        {
+            GetArg(m_Parser, m_hA, A); GetArg(m_Parser, m_hB, B); std::string Do; GetArg(m_Parser, m_hC, Do);
+            const int r = StateRow(*pD, A); if (r < 0) return "LocoScript: no state named " + A;
+            const auto E = B == "Enter" ? session::script_event::enter : B == "Exit" ? session::script_event::exit : B == "Update" ? session::script_event::update : session::script_event(-1);
+            if (int(E) < 0) return "LocoScript: -Event is Enter, Exit or Update";
+            std::string W; GetArg(m_Parser, m_hD, W); const int wi = W.empty() ? -1 : InputRow(*pD, W);
+            if (!W.empty() && wi < 0) return "LocoScript: no input named " + W;
+            if (Do == "new") { if (auto Er = m_S.NewStateScript(r, E, wi); !Er.empty()) return "LocoScript: " + Er; }
+            auto S = m_S.Desc()->m_States[std::size_t(r)]; const auto& Ref = session::ScriptOf(S, E);
+            if (Do == "open") { if (auto Er = m_S.OpenScript(Ref); !Er.empty()) return "LocoScript: " + Er; }
+            if (Ref.empty()) return std::format("{} {}: no script", A, session::ScriptEventName(E));
+            const auto [Name, Path] = m_S.ScriptInfo(Ref);
+            std::string When; { xvisual_script::descriptor V; xproperty::settings::context C; if (!Path.empty() && !V.Serialize(true, Path, C)) When = V.m_System.m_When; }
+            return std::format("{} {}: script {:016X} {}, runs when {}{}", A, session::ScriptEventName(E), Ref.m_Instance.m_Value, Name, When, Do == "open" ? " (opened)" : "");
         }
         case kind::newinput:
         {
