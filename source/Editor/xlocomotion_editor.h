@@ -182,7 +182,7 @@ namespace xlocomotion_editor
         xfade                                       m_XFade;                // the preview's crossfade (Blend How: Crossfade)
         bool                                        m_bInStep = false;  // the active state started in step with a rhythm channel   // the active state's clip time at its entry (start in step); clip time = time in state + this
         std::map<std::uint64_t, xanimation::rhythm::track> m_Tracks;     // (clip << 32 | bone name hash) -> the channel baked over the clip
-        std::map<int, std::vector<std::vector<xmath::fvec3>>> m_Poses;   // clip -> each frame's grounded bone positions (pose match)
+        std::map<int, xlocomotion::motion::clip_poses> m_Poses;           // clip -> each frame's grounded bone positions (+ trajectory: pose match)
         float                                       m_InStepAlike = 1;  // started in step: how alike the plant it chose lands (cosine, R244)
         float                                       m_InStepError = -1; // the in-step start's pose error (m, RMS; R245: pose match wins only by a margin)
         float                                       m_MatchError = -1;  // the active state started pose matched: its error (m, RMS); -1: it did not
@@ -491,7 +491,7 @@ namespace xlocomotion_editor
             return &(m_Tracks[Key] = xlocomotion::motion::BakeRhythm(*pP, pSk->getBones(), c, b));
         }
         // A clip's frames as grounded bone positions (forward kinematics, the root's ground point removed): what pose match compares
-        const std::vector<std::vector<xmath::fvec3>>* ClipPoses(int c) noexcept
+        const xlocomotion::motion::clip_poses* ClipPoses(int c) noexcept
         {
             auto* pP = Package(); auto* pSk = m_SkeletonRef.empty() ? nullptr : xresource::g_Mgr.getResource(m_SkeletonRef);
             if (!pP || !pSk || c < 0 || pP->m_nBones != pSk->getBones().size()) return nullptr;
