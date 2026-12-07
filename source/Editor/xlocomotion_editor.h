@@ -262,7 +262,7 @@ namespace xlocomotion_editor
             };
             m_DescriptorInspector.m_Inspector.m_OnCustomRenderReplaceValue.Register(m_OnDescCustom);
             if (pDevice) (void)m_Preview.Init(*pDevice);
-            AddPanel("Conditions",  dock::left,        [this] { RenderConditions(); });
+            AddPanel("Conditions",  dock::left,        [this] { PublishOutline(); RenderConditions(); });
             AddPanel("Input Watch", dock::left_bottom, [this] { RenderInputWatch(); });
             AddPanel("Preview",     dock::center,      [this] { RenderPreview(); }, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
             AddPanel("Descriptor",  dock::right,       [this] { m_DescriptorInspector.Show(); });
@@ -272,7 +272,11 @@ namespace xlocomotion_editor
             m_ShowPanel = "Timeline";      // the bottom strip opens on the selected state's Timeline (Debug is the run's record)
             Stop();
         }
-        ~session() override { m_Preview.Release(); }
+        ~session() override
+        {
+            m_Preview.Release();
+            for (auto it = xvisual_script::Outlines().begin(); it != xvisual_script::Outlines().end(); ) it = it->second.m_pOwner == this ? xvisual_script::Outlines().erase(it) : std::next(it);
+        }
         int LayoutVersion() const noexcept override { return 4; }     // layout v2 (R231) + the Timeline tab
         float LeftDockRatio() const noexcept override { return 0.42f; } // the Conditions table is the editor's centre
 
@@ -1322,10 +1326,39 @@ namespace xlocomotion_editor
                 return {};
             });
         }
+        // The script's editor draws the Locomotion's states as its tree (R241): every frame this editor is open, the states' paths and how to add
+        // or remove a function from there ("Ground/Stop OnEnter"); never saved, the script's editor reads it while it is here
+        std::string m_OutlineRoot;
+        void PublishOutline() noexcept
+        {
+            auto* pD = Desc(); if (!pD || pD->m_Script.empty()) return;
+            if (m_OutlineRoot.empty()) xresource_editor::g_LibMgr.getNodeInfo(m_Document.m_LibraryGuid, m_Document.m_Guid, [&](xresource_editor::library_db::info_node& N) { m_OutlineRoot = N.m_Info.m_Name; });
+            auto& O = xvisual_script::Outlines()[pD->m_Script.m_Instance.m_Value];
+            if (O.m_pOwner != this)
+            {
+                O.m_pOwner = this; O.m_Events = { "OnEnter", "OnExit", "OnUpdate" };
+                O.m_Add    = [this](const std::string& For) { return ForEvent(For, true); };
+                O.m_Remove = [this](const std::string& For) { return ForEvent(For, false); };
+            }
+            O.m_Root = m_OutlineRoot.empty() ? std::string("Locomotion") : m_OutlineRoot;
+            O.m_Paths.clear(); for (const auto& S : pD->m_States) O.m_Paths.push_back(StatePath(S.m_Id));
+        }
+        std::string ForEvent(const std::string& For, bool bAdd) noexcept      // "Ground/Stop OnEnter": add or remove that state's function
+        {
+            auto* pD = Desc(); if (!pD) return "no descriptor";
+            const auto s = For.rfind(' '); if (s == std::string::npos) return "not a state's function: " + For;
+            const auto Path = For.substr(0, s), Ev = For.substr(s + 1);
+            int r = -1; for (int i = 0; i < int(pD->m_States.size()); ++i) if (StatePath(pD->m_States[std::size_t(i)].m_Id) == Path) r = i;
+            if (r < 0) return "no state " + Path;
+            const auto E = Ev == "OnEnter" ? script_event::enter : Ev == "OnExit" ? script_event::exit : Ev == "OnUpdate" ? script_event::update : script_event(-1);
+            if (int(E) < 0) return "no event " + Ev;
+            return bAdd ? AddStateScript(r, E) : RemoveStateScript(r, E);
+        }
         std::string OpenStateScript(int r, script_event E) noexcept
         {
             auto* pD = Desc(); if (!pD || r < 0 || r >= int(pD->m_States.size())) return "no such state";
             if (pD->m_Script.empty()) return "the Locomotion has no script";
+            PublishOutline();
             xvisual_script::OpenAt()[pD->m_Script.m_Instance.m_Value] = ScriptFor(pD->m_States[std::size_t(r)].m_Id, E);     // (its editor shows that function)
             return OpenScript(pD->m_Script);
         }
