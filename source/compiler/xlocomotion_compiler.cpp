@@ -174,7 +174,7 @@ namespace xlocomotion_compiler
                 if (S.m_Exit == xanimation::state::exit_kind::named && S.m_ExitRhythm) P.m_ExitBone = Bone(S.m_ExitRhythm);
                 if (S.m_Pose == xlocomotion_desc::pose_kind::blend_space)
                 {
-                    P.m_AxisX = m_Descriptor.FindInput(S.m_AxisX); P.m_AxisY = m_Descriptor.FindInput(S.m_AxisY);
+                    P.m_AxisX = m_Descriptor.FindInput(S.m_AxisX); P.m_AxisY = m_Descriptor.FindInput(S.m_AxisY); P.m_AxisSmoothing = S.m_AxisSmoothing;
                     for (auto& B : S.m_Points) P.m_Points.push_back({ B.m_X, S.m_AxisY ? B.m_Y : 0.0f, ClipName(B.m_Clip, S.m_Name) });
                 }
                 return xlocomotion::PlayLine(P);

@@ -34,13 +34,14 @@ namespace xlocomotion
         std::uint32_t   m_ExitEvent = 0;        // the clip event (CRC32 of its name) that opens a named exit; 0: none (a rhythm exit: its clip's end)
         bool            m_bPoseMatch = false;
         int             m_AxisX = -1, m_AxisY = -1;     // a blend space's inputs (indices into the table's inputs); X -1: not a blend space
+        float           m_AxisSmoothing = 0;            // seconds its sample takes to follow the inputs (xanimation::blend_space::smoother)
         std::vector<space_point> m_Points;
         std::string     m_InStepBone, m_ExitBone;   // rhythm channels by their bone (empty: none)
     };
     inline std::string PlayLine(const state_play& P)
     {
         std::string S = std::format("play\t{}\t{}\t{}\t{}\t{}\t{}\n", P.m_State, int(P.m_bLoop), P.m_BlendIn, P.m_ExitEvent, int(P.m_bPoseMatch), P.m_Clip);
-        if (P.m_AxisX >= 0) S += std::format("space\t{}\t{}\t{}\n", P.m_State, P.m_AxisX, P.m_AxisY);
+        if (P.m_AxisX >= 0) S += std::format("space\t{}\t{}\t{}\t{}\n", P.m_State, P.m_AxisX, P.m_AxisY, P.m_AxisSmoothing);
         for (auto& Pt : P.m_Points) S += std::format("point\t{}\t{}\t{}\t{}\n", P.m_State, Pt.m_X, Pt.m_Y, Pt.m_Clip);
         if (!P.m_InStepBone.empty()) S += std::format("instep\t{}\t{}\n", P.m_State, P.m_InStepBone);
         if (!P.m_ExitBone.empty())   S += std::format("exitstep\t{}\t{}\n", P.m_State, P.m_ExitBone);
@@ -70,9 +71,9 @@ namespace xlocomotion
                 }
                 else if (F[0] == "space")
                 {
-                    int x = -1, y = -1;
-                    if (F.size() != 4 || !Num(F[1], Id) || !Num(F[2], x) || !Num(F[3], y) || x < 0 || x >= int(m_Table.m_Inputs.size()) || y >= int(m_Table.m_Inputs.size())) { Why = "a space line: " + L; return false; }
-                    auto& Q = At(Id); Q.m_AxisX = x; Q.m_AxisY = y;
+                    int x = -1, y = -1; float Sm = 0;     // (a 5th field: the axis smoothing; older files have none)
+                    if (F.size() < 4 || F.size() > 5 || !Num(F[1], Id) || !Num(F[2], x) || !Num(F[3], y) || (F.size() == 5 && !Num(F[4], Sm)) || x < 0 || x >= int(m_Table.m_Inputs.size()) || y >= int(m_Table.m_Inputs.size())) { Why = "a space line: " + L; return false; }
+                    auto& Q = At(Id); Q.m_AxisX = x; Q.m_AxisY = y; Q.m_AxisSmoothing = Sm;
                 }
                 else if (F[0] == "point")
                 {

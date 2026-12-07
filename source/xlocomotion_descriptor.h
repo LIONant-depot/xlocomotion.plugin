@@ -186,6 +186,7 @@ namespace xlocomotion_desc
         pose_kind                   m_Pose = pose_kind::clip;
         std::uint32_t               m_AxisX = 0, m_AxisY = 0;   // a blend space's inputs (ids); no Y: a line (1D)
         std::vector<blend_point>    m_Points;
+        float                       m_AxisSmoothing = 0.15f;    // a blend space: seconds its sample takes to follow the inputs (95 %); 0: at once
         std::uint32_t               m_SubInitial = 0, m_SubFallback = 0;    // sub-states: the child table's start and fallback states (0: its top row / none)
         std::vector<std::uint32_t>  m_SubColumns;           // sub-states: the inputs its table shows as columns (the same inputs; its own subset)
         float BlendTime(std::uint32_t From) const noexcept { for (auto& E : m_BlendFrom) if (E.m_From == From) return E.m_Time; return m_BlendIn; }
@@ -203,6 +204,9 @@ namespace xlocomotion_desc
         , obj_member<"AxisX",       &state::m_AxisX, member_flags<flags::DONT_SHOW>>
         , obj_member<"AxisY",       &state::m_AxisY, member_flags<flags::DONT_SHOW>>
         , obj_member<"Points",      &state::m_Points, member_flags<flags::DONT_SHOW>>
+        , obj_member<"AxisSmoothing", &state::m_AxisSmoothing
+                    , member_help<"Seconds the blend's sample takes to follow its inputs (95 % of a change): a stick flicked from left to right glides through the clips between instead of snapping. 0 = the inputs at once">
+                    , member_dynamic_flags<+[](const state& O) { xproperty::flags::type F{}; F.m_bDontShow = O.m_Pose != pose_kind::blend_space; return F; }> >
         , obj_member<"SubInitial",  &state::m_SubInitial, member_flags<flags::DONT_SHOW>>
         , obj_member<"SubFallback", &state::m_SubFallback, member_flags<flags::DONT_SHOW>>
         , obj_member<"SubColumns",  &state::m_SubColumns, member_flags<flags::DONT_SHOW>>
@@ -298,12 +302,17 @@ namespace xlocomotion_desc
         }
 
         // A blend space's weights at these input values (by input index): one per point
-        void BlendWeights(const state& S, std::span<const float> Values, std::vector<float>& W) const
+        void BlendWeights(const state& S, std::span<const float> Values, std::vector<float>& W) const { BlendWeightsAt(S, BlendSample(S, Values), W); }
+        // where a blend space samples at these input values (by input index), before its axis smoothing
+        xanimation::blend_space::point BlendSample(const state& S, std::span<const float> Values) const
+        {
+            const int x = FindInput(S.m_AxisX), y = FindInput(S.m_AxisY);
+            return { x >= 0 && x < int(Values.size()) ? Values[std::size_t(x)] : 0.0f, y >= 0 && y < int(Values.size()) ? Values[std::size_t(y)] : 0.0f };
+        }
+        void BlendWeightsAt(const state& S, xanimation::blend_space::point At, std::vector<float>& W) const
         {
             W.assign(S.m_Points.size(), 0.0f); if (S.m_Points.empty()) return;
             std::vector<xanimation::blend_space::point> P; for (auto& B : S.m_Points) P.push_back({ B.m_X, S.m_AxisY ? B.m_Y : 0.0f });
-            const int x = FindInput(S.m_AxisX), y = FindInput(S.m_AxisY);
-            const xanimation::blend_space::point At{ x >= 0 && x < int(Values.size()) ? Values[std::size_t(x)] : 0.0f, y >= 0 && y < int(Values.size()) ? Values[std::size_t(y)] : 0.0f };
             xanimation::blend_space::Weights(P, At, W);
         }
 

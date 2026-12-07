@@ -193,6 +193,8 @@ namespace xlocomotion_editor
         std::vector<std::vector<std::uint32_t>>     m_Paths;            // per tick, the active path after it
         std::uint32_t                               m_Level = 0;        // the table the Conditions panel shows: a sub-state's id, 0 the top table
         double                                      m_Phase = 0;        // a blend space leaf: its clips' shared phase (cycles; its clock runs at the blend's length)
+        xanimation::blend_space::smoother           m_Sm;               // a blend space leaf: its sample following the inputs (AxisSmoothing)
+        std::uint32_t                               m_SmState = 0;      // the leaf m_Sm follows (0: none)
         int                                         m_PointSel = -1, m_PointDrag = -1; bool m_bSampleDrag = false; float m_DragX = 0, m_DragY = 0;      // the blend space canvas
         std::vector<st::snapshot>                   m_Snaps;            // the inputs each tick decided on (the cells' colours when inspecting)
         std::vector<std::string>                    m_Fired;            // per tick: the clip events that fired
@@ -304,7 +306,7 @@ namespace xlocomotion_editor
             auto* pD = Desc();
             m_Table = pD ? pD->ToTable() : st::table{};
             m_RT.Begin(m_Table); m_Snap.Init(m_Table); SyncInputs();
-            m_Trace.clear(); m_Paths.clear(); m_Snaps.clear(); m_Fired.clear(); m_iInspect = -1; m_Acc = 0; ++m_TableRev; m_Play = play::stopped; m_ClipOffset = 0; m_bInStep = false; m_MatchError = -1; m_bBlendCut = false; m_RT.SetBlend(0); m_XFade.m_bActive = false; m_Phase = 0;
+            m_Trace.clear(); m_Paths.clear(); m_Snaps.clear(); m_Fired.clear(); m_iInspect = -1; m_Acc = 0; ++m_TableRev; m_Play = play::stopped; m_ClipOffset = 0; m_bInStep = false; m_MatchError = -1; m_bBlendCut = false; m_RT.SetBlend(0); m_XFade.m_bActive = false; m_Phase = 0; m_SmState = 0;
         }
         // the path's ids (root first)
         std::vector<std::uint32_t> PathIds() const { std::vector<std::uint32_t> V; for (auto& L : m_RT.m_Levels) V.push_back(L.m_Active); return V; }
@@ -353,8 +355,9 @@ namespace xlocomotion_editor
         blend_now BlendNow(const ld::state& S) noexcept
         {
             blend_now B; auto* pD = Desc(); auto* pP = Package(); if (!pD) return B;
-            const auto V = m_Play != play::stopped && !m_Snaps.empty() ? m_Snaps.back().m_Values : InputValues();
-            pD->BlendWeights(S, V, B.m_W);
+            const bool bRun = m_Play != play::stopped && !m_Snaps.empty();
+            if (bRun && m_SmState == S.m_Id && m_Sm.m_bSet) pD->BlendWeightsAt(S, m_Sm.m_At, B.m_W);      // (the run's smoothed sample, as in game)
+            else pD->BlendWeights(S, bRun ? m_Snaps.back().m_Values : InputValues(), B.m_W);
             float Best = -1;
             for (std::size_t k = 0; k < S.m_Points.size(); ++k)
             {
@@ -538,6 +541,13 @@ namespace xlocomotion_editor
             m_Paths.push_back(PathIds());
             const std::uint32_t Leaf = m_RT.Leaf(); const int li = pD->FindState(Leaf);
             const bool bBlendLeaf = li >= 0 && pD->m_States[std::size_t(li)].m_Pose == ld::pose_kind::blend_space;
+            if (bBlendLeaf)     // the sample follows the inputs over the state's AxisSmoothing (the game's RunStates does the same)
+            {
+                const auto& Sb = pD->m_States[std::size_t(li)];
+                if (m_SmState != Leaf) { m_SmState = Leaf; m_Sm.Reset(); }
+                m_Sm.Step(pD->BlendSample(Sb, m_Snap.m_Values), float(tick_dt_v), Sb.m_AxisSmoothing);
+            }
+            else m_SmState = 0;
             // entered a state: its clip starts at its start, or in step with a rhythm channel (the phase the previous clip had on it)
             if (Leaf != Before)
             {
@@ -580,6 +590,7 @@ namespace xlocomotion_editor
                     {
                         const int k = pD->FindState(Id); if (k < 0) continue; const auto& X = pD->m_States[std::size_t(k)];
                         if (X.m_Exit != st::exit_kind::named) continue;
+                        if (X.m_ExitRhythm && (pS->m_bLoop || bBlendLeaf)) m_RT.Rearm(m_Table, ld::ExitMarkerId(X));     // (a loop's touch-down is a moment, as in game)
                         if (X.m_ExitRhythm) { if (const auto* pR = Rhythm(X.m_ExitRhythm)) if (const auto* pT = Track(c, *pR)) for (float d : pT->m_Down) if (Crossed(d)) { m_RT.Signal(m_Table, ld::ExitMarkerId(X)); Fired += pR->m_Name + " touch-down "; break; } }
                         else for (auto& E : pP->getClipEvents(c)) if (Crossed(E.m_Time) && E.m_NameHash == xstrtool::CRC32(X.m_ExitMarker)) { m_RT.Signal(m_Table, ld::MarkerId(X.m_ExitMarker)); Fired += X.m_ExitMarker + " "; }
                     }
