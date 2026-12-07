@@ -19,6 +19,9 @@ namespace xlocomotion
     //   play  <state id> <loop 0|1> <blend in s> <exit event: its name's CRC32, 0 none> <pose match 0|1> <clip name>
     //   space <state id> <X input index> <Y input index, -1: a line>      (a blend space: its clips follow as points)
     //   point <state id> <x> <y> <clip name>
+    //   instep   <state id> <bone>  (Start in step: the clip starts at the phase the previous clip had on that rhythm channel's bone)
+    //   exitstep <state id> <bone>  (a named exit opens at that channel's touch-down on the state's clip)
+    //   exitstep <state id> <bone>  (a named exit at that channel's touch-down)
     // The table nests sub-states (xanimation::state "sub" / "end"); a sub-state's play line names no clip (its active child plays).
     inline constexpr const char* states_file_v = "states.txt";
     struct space_point { float m_X = 0, m_Y = 0; std::string m_Clip; };
@@ -32,12 +35,15 @@ namespace xlocomotion
         bool            m_bPoseMatch = false;
         int             m_AxisX = -1, m_AxisY = -1;     // a blend space's inputs (indices into the table's inputs); X -1: not a blend space
         std::vector<space_point> m_Points;
+        std::string     m_InStepBone, m_ExitBone;   // rhythm channels by their bone (empty: none)
     };
     inline std::string PlayLine(const state_play& P)
     {
         std::string S = std::format("play\t{}\t{}\t{}\t{}\t{}\t{}\n", P.m_State, int(P.m_bLoop), P.m_BlendIn, P.m_ExitEvent, int(P.m_bPoseMatch), P.m_Clip);
         if (P.m_AxisX >= 0) S += std::format("space\t{}\t{}\t{}\n", P.m_State, P.m_AxisX, P.m_AxisY);
         for (auto& Pt : P.m_Points) S += std::format("point\t{}\t{}\t{}\t{}\n", P.m_State, Pt.m_X, Pt.m_Y, Pt.m_Clip);
+        if (!P.m_InStepBone.empty()) S += std::format("instep\t{}\t{}\n", P.m_State, P.m_InStepBone);
+        if (!P.m_ExitBone.empty())   S += std::format("exitstep\t{}\t{}\n", P.m_State, P.m_ExitBone);
         return S;
     }
     struct states
@@ -73,6 +79,11 @@ namespace xlocomotion
                     space_point Pt;
                     if (F.size() != 5 || !Num(F[1], Id) || !Num(F[2], Pt.m_X) || !Num(F[3], Pt.m_Y)) { Why = "a point line: " + L; return false; }
                     Pt.m_Clip = F[4]; At(Id).m_Points.push_back(std::move(Pt));
+                }
+                else if (F[0] == "instep" || F[0] == "exitstep")
+                {
+                    if (F.size() != 3 || !Num(F[1], Id) || F[2].empty()) { Why = "a rhythm line: " + L; return false; }
+                    (F[0] == "instep" ? At(Id).m_InStepBone : At(Id).m_ExitBone) = F[2];
                 }
             }
             return true;

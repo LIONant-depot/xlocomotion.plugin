@@ -163,9 +163,15 @@ namespace xlocomotion_compiler
                 const int i = m_Descriptor.FindState(Id); if (i < 0) return {};
                 const auto& S = m_Descriptor.m_States[std::size_t(i)];
                 const std::uint32_t ExitEvent = S.m_Exit == xanimation::state::exit_kind::named && !S.m_ExitRhythm && !S.m_ExitMarker.empty() ? xstrtool::CRC32(S.m_ExitMarker) : 0;
-                if (S.m_Exit == xanimation::state::exit_kind::named && S.m_ExitRhythm)
-                    LogMessage(xresource_pipeline::msg_type::WARNING, std::format("State '{}': its exit waits for a rhythm channel's touch-down; in game it opens at the end of its clip until the channels run in game", S.m_Name));
+                // a rhythm channel by its bone (the game bakes the channel over the clips itself, as the editor does)
+                const auto Bone = [&](std::uint32_t Id) -> std::string
+                {
+                    for (auto& R : m_Descriptor.m_Rhythms) if (R.m_Id == Id) { if (R.m_Bone.empty()) LogMessage(xresource_pipeline::msg_type::WARNING, std::format("State '{}': the rhythm channel '{}' names no bone", S.m_Name, R.m_Name)); return R.m_Bone; }
+                    LogMessage(xresource_pipeline::msg_type::WARNING, std::format("State '{}': a rhythm channel the subject no longer has", S.m_Name)); return {};
+                };
                 xlocomotion::state_play P{ S.m_Id, S.m_Pose == xlocomotion_desc::pose_kind::clip ? ClipName(S.m_Clip, S.m_Name) : std::string{}, S.m_bLoop, S.m_BlendIn, ExitEvent, S.m_StartInStep == xlocomotion_desc::start_pose_match_v };
+                if (S.m_StartInStep && S.m_StartInStep != xlocomotion_desc::start_pose_match_v) P.m_InStepBone = Bone(S.m_StartInStep);
+                if (S.m_Exit == xanimation::state::exit_kind::named && S.m_ExitRhythm) P.m_ExitBone = Bone(S.m_ExitRhythm);
                 if (S.m_Pose == xlocomotion_desc::pose_kind::blend_space)
                 {
                     P.m_AxisX = m_Descriptor.FindInput(S.m_AxisX); P.m_AxisY = m_Descriptor.FindInput(S.m_AxisY);
