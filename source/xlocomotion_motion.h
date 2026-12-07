@@ -25,7 +25,7 @@ namespace xlocomotion::motion
             X[std::size_t(f)] = W[std::size_t(b)].TransformPosition(xmath::fvec3(0, 0, 0));
             if (f < int(RM.size())) X[std::size_t(f)] = X[std::size_t(f)] + RM[std::size_t(f)];
         }
-        return xanimation::rhythm::track::FromContacts(xanimation::FindContacts(X, Clip.m_FPS), Clip.m_FPS, int(Clip.m_nFrames), Clip.m_bLoop);
+        return xanimation::rhythm::track::FromContacts(xanimation::FindContacts(X, Clip.m_FPS), Clip.m_FPS, int(Clip.m_nFrames), Clip.m_bLoop, X);     // (X: each touch-down's landing velocity, R244)
     }
 
     // Clip c's frames as grounded bone positions (forward kinematics, the root's ground point removed): what pose match compares

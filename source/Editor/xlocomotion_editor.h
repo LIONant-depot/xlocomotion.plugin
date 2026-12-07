@@ -183,6 +183,7 @@ namespace xlocomotion_editor
         bool                                        m_bInStep = false;  // the active state started in step with a rhythm channel   // the active state's clip time at its entry (start in step); clip time = time in state + this
         std::map<std::uint64_t, xanimation::rhythm::track> m_Tracks;     // (clip << 32 | bone name hash) -> the channel baked over the clip
         std::map<int, std::vector<std::vector<xmath::fvec3>>> m_Poses;   // clip -> each frame's grounded bone positions (pose match)
+        float                                       m_InStepAlike = 1;  // started in step: how alike the plant it chose lands (cosine, R244)
         float                                       m_MatchError = -1;  // the active state started pose matched: its error (m, RMS); -1: it did not
         std::function<void(xproperty::inspector&, const xproperty::type::object&, void*, std::string_view, const xproperty::any&, bool&)> m_OnDescCustom;
         std::string                                 m_PreviewNote;
@@ -568,7 +569,7 @@ namespace xlocomotion_editor
                 if (const auto* pR = si >= 0 ? Rhythm(pD->m_States[si].m_StartInStep) : nullptr)
                     if (const auto *pOld = Track(ClipOf(Before), *pR), *pNew = Track(ClipOf(Leaf), *pR); pOld && pNew)
                         if (const float Ph = pOld->Phase(float(Tb)); Ph >= 0)
-                            if (const float t = pNew->TimeInStep(Ph, pOld->Period(float(Tb))); t >= 0) { m_ClipOffset = t; m_bInStep = true; }
+                            if (const float t = pNew->TimeInStep(Ph, pOld->Period(float(Tb)), 0, pOld->DownVelAt(float(Tb)), &m_InStepAlike); t >= 0) { m_ClipOffset = t; m_bInStep = true; }
                 // pose matched: the previous clip's pose at the switch (and its next frame: where it is heading) searched in the new clip
                 if (si >= 0 && pD->m_States[si].m_StartInStep == ld::start_pose_match_v)
                     if (const auto *pOld = ClipPoses(ClipOf(Before)), *pNew = ClipPoses(ClipOf(Leaf)); pOld && pNew)
@@ -600,7 +601,18 @@ namespace xlocomotion_editor
                         const int k = pD->FindState(Id); if (k < 0) continue; const auto& X = pD->m_States[std::size_t(k)];
                         if (X.m_Exit != st::exit_kind::named) continue;
                         if (X.m_ExitRhythm && (pS->m_bLoop || bBlendLeaf)) m_RT.Rearm(m_Table, ld::ExitMarkerId(X));     // (a loop's touch-down is a moment, as in game)
-                        if (X.m_ExitRhythm) { if (const auto* pR = Rhythm(X.m_ExitRhythm)) if (const auto* pT = Track(c, *pR)) for (float d : pT->m_Down) if (Crossed(d)) { m_RT.Signal(m_Table, ld::ExitMarkerId(X)); Fired += pR->m_Name + " touch-down "; break; } }
+                        if (X.m_ExitRhythm) { if (const auto* pR = Rhythm(X.m_ExitRhythm)) if (const auto* pT = Track(c, *pR)) for (std::size_t i = 0; i < pT->m_Down.size(); ++i) if (Crossed(pT->m_Down[i]))
+                        {   // R244: only the touch-down that lands the way the next state's clip does (the switch tried on a copy says which state)
+                            float Alike = 1; bool bLeave = true; std::string To;
+                            if (!pT->m_DownVel.empty())
+                            {
+                                auto Dry = m_RT; Dry.Signal(m_Table, ld::ExitMarkerId(X)); Dry.Decide(m_Table, m_Snap, m_Trace.size() + 1);
+                                if (Dry.Leaf() != Leaf) if (const auto* pN = Track(ClipOf(Dry.Leaf()), *pR)) { bLeave = pT->LeaveAt(i, *pN, &Alike); if (const int n = pD->FindState(Dry.Leaf()); n >= 0) To = pD->m_States[std::size_t(n)].m_Name; }
+                            }
+                            const int Deg = int(std::lround(std::acos(std::clamp(Alike, -1.0f, 1.0f)) * 57.2958f));
+                            if (!bLeave) { Fired += std::format("{} touch-down passed ({} lands {} deg off; a later one lands closer) ", pR->m_Name, To, Deg); continue; }
+                            m_RT.Signal(m_Table, ld::ExitMarkerId(X)); Fired += To.empty() ? pR->m_Name + " touch-down " : std::format("{} touch-down (lands {} deg off {}) ", pR->m_Name, Deg, To); break;
+                        } }
                         else for (auto& E : pP->getClipEvents(c)) if (Crossed(E.m_Time) && E.m_NameHash == xstrtool::CRC32(X.m_ExitMarker)) { m_RT.Signal(m_Table, ld::MarkerId(X.m_ExitMarker)); Fired += X.m_ExitMarker + " "; }
                     }
                     for (auto& E : pP->getClipEvents(c)) if (Crossed(E.m_Time) && Fired.find(std::format("#{:08X}", E.m_NameHash)) == std::string::npos) { bool bNamed = false; for (auto Id : PathIds()) if (const int k = pD->FindState(Id); k >= 0 && E.m_NameHash == xstrtool::CRC32(pD->m_States[std::size_t(k)].m_ExitMarker)) bNamed = true; if (!bNamed) Fired += std::format("#{:08X} ", E.m_NameHash); }
@@ -1790,7 +1802,7 @@ namespace xlocomotion_editor
                 const auto E = xlocomotion::StateEvents(t ? m_S.PathText(m_S.m_Paths[t - 1]) : std::string{}, m_S.PathText(m_S.m_Paths[t]));
                 for (std::size_t a = 0; a < E.size();) { auto b = E.find('\n', a); Ev += (Ev.empty() ? "; events: " : ", ") + E.substr(a, b - a); a = b + 1; }
             }
-            return std::format("tick {}: {} ({:.2f} s, exit {}{}{}{}{})", m_S.m_Trace.size(), m_S.PathText(m_S.PathIds()), L.m_TimeInState, m_S.m_RT.ExitOpen(0) ? "open" : "closed", m_S.BlendWords(m_S.m_RT.Leaf()), L.m_BlendLeft > 0 ? std::format(", switch blend {:.2f} s left", L.m_BlendLeft) : std::string{}, m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : m_S.m_XFade.m_bActive ? std::format(", crossfading {:.2f} of {:.2f} s", m_S.m_XFade.m_Elapsed, m_S.m_XFade.m_Time) : std::string{}, m_S.m_bInStep ? std::format(", clip from {:.2f} s (in step)", m_S.m_ClipOffset) : m_S.m_MatchError >= 0 ? std::format(", clip from {:.2f} s (pose matched, {:.1f} cm off)", m_S.m_ClipOffset, m_S.m_MatchError * 100) : std::string{}) + Ev;
+            return std::format("tick {}: {} ({:.2f} s, exit {}{}{}{}{})", m_S.m_Trace.size(), m_S.PathText(m_S.PathIds()), L.m_TimeInState, m_S.m_RT.ExitOpen(0) ? "open" : "closed", m_S.BlendWords(m_S.m_RT.Leaf()), L.m_BlendLeft > 0 ? std::format(", switch blend {:.2f} s left", L.m_BlendLeft) : std::string{}, m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : m_S.m_XFade.m_bActive ? std::format(", crossfading {:.2f} of {:.2f} s", m_S.m_XFade.m_Elapsed, m_S.m_XFade.m_Time) : std::string{}, m_S.m_bInStep ? std::format(", clip from {:.2f} s (in step, landing {:.0f} deg off)", m_S.m_ClipOffset, std::acos(std::clamp(m_S.m_InStepAlike, -1.0f, 1.0f)) * 57.2958f) : m_S.m_MatchError >= 0 ? std::format(", clip from {:.2f} s (pose matched, {:.1f} cm off)", m_S.m_ClipOffset, m_S.m_MatchError * 100) : std::string{}) + Ev;
         }
         case kind::trace:
         {   // the top table's decision (as before), its path, and every level's decision (each against its own table)
