@@ -184,6 +184,7 @@ namespace xlocomotion_editor
         std::map<std::uint64_t, xanimation::rhythm::track> m_Tracks;     // (clip << 32 | bone name hash) -> the channel baked over the clip
         std::map<int, std::vector<std::vector<xmath::fvec3>>> m_Poses;   // clip -> each frame's grounded bone positions (pose match)
         float                                       m_InStepAlike = 1;  // started in step: how alike the plant it chose lands (cosine, R244)
+        float                                       m_InStepError = -1; // the in-step start's pose error (m, RMS; R245: pose match wins only by a margin)
         float                                       m_MatchError = -1;  // the active state started pose matched: its error (m, RMS); -1: it did not
         std::function<void(xproperty::inspector&, const xproperty::type::object&, void*, std::string_view, const xproperty::any&, bool&)> m_OnDescCustom;
         std::string                                 m_PreviewNote;
@@ -561,7 +562,7 @@ namespace xlocomotion_editor
             // entered a state: its clip starts at its start, or in step with a rhythm channel (the phase the previous clip had on it)
             if (Leaf != Before)
             {
-                m_ClipOffset = 0; m_bInStep = false; m_MatchError = -1; m_Phase = 0; m_InStepAlike = 1;
+                m_ClipOffset = 0; m_bInStep = false; m_MatchError = -1; m_Phase = 0; m_InStepAlike = 1; m_InStepError = -1;
                 const int si = li;
                 m_bBlendCut = si >= 0 && bWasBlending && pD->m_States[si].m_WhenInterrupting == ld::on_interrupt::cut;
                 m_RT.SetBlend(si < 0 || m_bBlendCut ? 0 : pD->m_States[si].BlendTime(Before));     // the table's "wait" reads it
@@ -570,14 +571,15 @@ namespace xlocomotion_editor
                     if (const auto *pOld = Track(ClipOf(Before), *pR), *pNew = Track(ClipOf(Leaf), *pR); pOld && pNew)
                         if (const float Ph = pOld->Phase(float(Tb)); Ph >= 0)
                             if (const float t = pNew->TimeInStep(Ph, pOld->Period(float(Tb)), 0, pOld->DownVelAt(float(Tb)), &m_InStepAlike); t >= 0) { m_ClipOffset = t; m_bInStep = true; }
-                const bool bInStepOff = m_bInStep && m_InStepAlike < xlocomotion::motion::in_step_min_alike_v;     // R245: lands too far off: pose matched instead
-                // pose matched: the previous clip's pose at the switch (and its next frame: where it is heading) searched in the new clip
-                if (si >= 0 && (pD->m_States[si].m_StartInStep == ld::start_pose_match_v || bInStepOff))
+                // R245: pose matched (the previous clip's pose at the switch and where it heads, searched in the new clip) when the state asks
+                // for it, or when it fits the in-step start clearly better - the game's rule, xlocomotion::motion::ChooseStart
+                if (const bool bPose = si >= 0 && pD->m_States[si].m_StartInStep == ld::start_pose_match_v; bPose || m_bInStep)
                     if (const auto *pOld = ClipPoses(ClipOf(Before)), *pNew = ClipPoses(ClipOf(Leaf)); pOld && pNew)
                     {
-                        const int bi = pD->FindState(Before); float Err = -1;
-                        const float t = xlocomotion::motion::PoseMatchStart(*pOld, Package()->getClips()[ClipOf(Before)].m_FPS, bi >= 0 && pD->m_States[bi].m_bLoop, Tb, *pNew, Package()->getClips()[ClipOf(Leaf)].m_FPS, pD->m_States[si].m_bLoop, &Err);
-                        if (t >= 0) { m_ClipOffset = t; m_MatchError = Err; m_bInStep = false; }
+                        const int bi = pD->FindState(Before);
+                        const auto Ch = xlocomotion::motion::ChooseStart(m_bInStep ? m_ClipOffset : -1.0f, bPose, pOld, Package()->getClips()[ClipOf(Before)].m_FPS, bi >= 0 && pD->m_States[bi].m_bLoop, Tb, pNew, Package()->getClips()[ClipOf(Leaf)].m_FPS, pD->m_States[si].m_bLoop);
+                        m_InStepError = Ch.m_InStepError;
+                        if (Ch.m_bPoseMatched) { m_ClipOffset = Ch.m_Time; m_MatchError = Ch.m_PoseError; m_bInStep = false; }
                     }
                 if (bBlendLeaf)     // a blend space starts its shared phase where its heaviest clip would start
                 {
@@ -1803,7 +1805,7 @@ namespace xlocomotion_editor
                 const auto E = xlocomotion::StateEvents(t ? m_S.PathText(m_S.m_Paths[t - 1]) : std::string{}, m_S.PathText(m_S.m_Paths[t]));
                 for (std::size_t a = 0; a < E.size();) { auto b = E.find('\n', a); Ev += (Ev.empty() ? "; events: " : ", ") + E.substr(a, b - a); a = b + 1; }
             }
-            return std::format("tick {}: {} ({:.2f} s, exit {}{}{}{}{})", m_S.m_Trace.size(), m_S.PathText(m_S.PathIds()), L.m_TimeInState, m_S.m_RT.ExitOpen(0) ? "open" : "closed", m_S.BlendWords(m_S.m_RT.Leaf()), L.m_BlendLeft > 0 ? std::format(", switch blend {:.2f} s left", L.m_BlendLeft) : std::string{}, m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : m_S.m_XFade.m_bActive ? std::format(", crossfading {:.2f} of {:.2f} s", m_S.m_XFade.m_Elapsed, m_S.m_XFade.m_Time) : std::string{}, m_S.m_bInStep ? std::format(", clip from {:.2f} s (in step, landing {:.0f} deg off)", m_S.m_ClipOffset, std::acos(std::clamp(m_S.m_InStepAlike, -1.0f, 1.0f)) * 57.2958f) : m_S.m_MatchError >= 0 ? std::format(", clip from {:.2f} s ({}pose matched, {:.1f} cm off)", m_S.m_ClipOffset, m_S.m_InStepAlike < xlocomotion::motion::in_step_min_alike_v ? std::format("in step {:.0f} deg off: ", std::acos(std::clamp(m_S.m_InStepAlike, -1.0f, 1.0f)) * 57.2958f) : std::string{}, m_S.m_MatchError * 100) : std::string{}) + Ev;
+            return std::format("tick {}: {} ({:.2f} s, exit {}{}{}{}{})", m_S.m_Trace.size(), m_S.PathText(m_S.PathIds()), L.m_TimeInState, m_S.m_RT.ExitOpen(0) ? "open" : "closed", m_S.BlendWords(m_S.m_RT.Leaf()), L.m_BlendLeft > 0 ? std::format(", switch blend {:.2f} s left", L.m_BlendLeft) : std::string{}, m_S.m_Inert.m_bActive ? std::format(", blending {:.2f} s", m_S.m_Inert.m_Elapsed) : m_S.m_XFade.m_bActive ? std::format(", crossfading {:.2f} of {:.2f} s", m_S.m_XFade.m_Elapsed, m_S.m_XFade.m_Time) : std::string{}, m_S.m_bInStep ? std::format(", clip from {:.2f} s (in step, landing {:.0f} deg off{})", m_S.m_ClipOffset, std::acos(std::clamp(m_S.m_InStepAlike, -1.0f, 1.0f)) * 57.2958f, m_S.m_InStepError >= 0 ? std::format(", {:.1f} cm", m_S.m_InStepError * 100) : std::string{}) : m_S.m_MatchError >= 0 ? std::format(", clip from {:.2f} s ({}pose matched, {:.1f} cm off)", m_S.m_ClipOffset, m_S.m_InStepError >= 0 ? std::format("in step {:.1f} cm off: ", m_S.m_InStepError * 100) : std::string{}, m_S.m_MatchError * 100) : std::string{}) + Ev;
         }
         case kind::trace:
         {   // the top table's decision (as before), its path, and every level's decision (each against its own table)
