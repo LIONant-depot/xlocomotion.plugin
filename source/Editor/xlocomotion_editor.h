@@ -114,7 +114,7 @@ namespace xlocomotion_editor
     // The preview run, driven from the console (tests, the AI): queries, never undoable, never dirty the resource
     struct run_cmd : xundo::query_command_base
     {
-        enum class kind { input, step, trace, restart, select, stop, rhythm, exit, timeline, open, add, del, blend, newinput, function, script, events };
+        enum class kind { input, step, trace, restart, select, stop, rhythm, exit, timeline, open, add, del, blend, newinput, function, script, events, dup };
         session& m_S; kind m_Kind; const char* m_pHelp;
         xcmdline::parser::handle m_hA, m_hB, m_hC, m_hD, m_hE, m_hF;
         run_cmd(xundo::system& System, session& S, kind K, const char* pName, const char* pHelp) noexcept
@@ -138,6 +138,7 @@ namespace xlocomotion_editor
             if (m_Kind == kind::script) { m_hA = m_Parser.addOption("State", "The state's name", true, 1); m_hB = m_Parser.addOption("Event", "Enter | Exit | Update", true, 1); m_hC = m_Parser.addOption("Do", "add: a function for it in the Locomotion's script (made if none; a System on the Locomotion run when the event fired) | open: the script at that function | remove; none: say what it has", false, 1); m_hD = m_Parser.addOption("Writes", "With -Do new: the input the stub writes back to its Default (default: the first trigger or bool)", false, 1); }
             if (m_Kind == kind::newinput) { m_hA = m_Parser.addOption("Name", "The new input's name", true, 1); m_hB = m_Parser.addOption("Type", "Float (default) | Bool | Int", false, 1); }
             if (m_Kind == kind::events) m_hA = m_Parser.addOption("State", "The state whose clip's events to edit", true, 1);
+            if (m_Kind == kind::dup)    m_hA = m_Parser.addOption("State", "The state to copy (with every state inside it)", true, 1);
         }
         std::string Query() noexcept override;
     };
@@ -162,6 +163,7 @@ namespace xlocomotion_editor
         run_cmd m_CmdFunc   { m_Undo, *this, run_cmd::kind::function, "LocoFunction", "An input's visual-script function: its name, or -Do new (a stub returning its Default whose System writes it into the Locomotion component in the game) / -Do open. Usage: LocoFunction -Input Speed [-Do new|open]" };
         run_cmd m_CmdScript { m_Undo, *this, run_cmd::kind::script,  "LocoScript",  "A state's function for an event in the Locomotion's one script (R233, R240): what it is and when it runs, or -Do add (a System on the Locomotion run when the event fired; the stub writes one input back to its Default) / open / remove. Usage: LocoScript -State Jump -Event Enter [-Do add|open|remove] [-Writes <input>]" };
         run_cmd m_CmdNewIn  { m_Undo, *this, run_cmd::kind::newinput, "LocoNewInput", "Adds an input (an undoable edit; it shows in Input Watch). Usage: LocoNewInput -Name DirX [-Type Float|Bool|Int]" };
+        run_cmd m_CmdDup    { m_Undo, *this, run_cmd::kind::dup,     "LocoDuplicate", "Copies a state and every state inside it, below it in its table (an undoable edit; the row's context menu Duplicate). Usage: LocoDuplicate -State Move" };
         run_cmd m_CmdEvents { m_Undo, *this, run_cmd::kind::events,  "LocoEvents",  "Opens the package's editor at a state's clip, where its events are edited (the Timeline's Events row button). Usage: LocoEvents -State Stop" };
 
         // the preview (the Skin editor's runtime, reused)
@@ -836,12 +838,27 @@ namespace xlocomotion_editor
 
         void AddState(int At, const ld::state* pCopy) noexcept
         {
-            const std::uint32_t Level = m_Level;
+            const std::uint32_t Level = pCopy ? pCopy->m_Parent : m_Level;      // (a copy goes beside its original)
             Edit(pCopy ? "Duplicate state" : "Add state", [&](ld::descriptor& D)
             {
-                ld::state S = pCopy ? *pCopy : ld::state{}; S.m_Id = D.m_NextId++; S.m_Name = pCopy ? S.m_Name + " copy" : std::format("State {}", S.m_Id); S.m_Parent = Level;
-                if (pCopy) { S.m_SubInitial = S.m_SubFallback = 0; if (S.m_Pose == ld::pose_kind::sub_states) S.m_Pose = ld::pose_kind::clip; }    // ponytail: a duplicate copies the state, not the states inside it
-                D.m_States.insert(D.m_States.begin() + std::clamp(At, 0, int(D.m_States.size())), S);
+                if (!pCopy) { ld::state S; S.m_Id = D.m_NextId++; S.m_Name = std::format("State {}", S.m_Id); S.m_Parent = Level; D.m_States.insert(D.m_States.begin() + std::clamp(At, 0, int(D.m_States.size())), S); return; }
+                // a duplicate copies the state and every state inside it (new ids); what they say of each other moves to the copies, what they
+                // say of states outside stays
+                std::unordered_map<std::uint32_t, std::uint32_t> Map{ { pCopy->m_Id, D.m_NextId++ } };
+                std::vector<ld::state> Inside;      // (in the descriptor's order: each table keeps its rows' order)
+                for (bool bMore = true; bMore; ) { bMore = false; for (auto& S : D.m_States) if (Map.count(S.m_Parent) && !Map.count(S.m_Id)) { Map[S.m_Id] = D.m_NextId++; bMore = true; } }
+                for (auto& S : D.m_States) if (S.m_Id != pCopy->m_Id && Map.count(S.m_Id)) Inside.push_back(S);
+                const auto M = [&](std::uint32_t Id) { const auto it = Map.find(Id); return it == Map.end() ? Id : it->second; };
+                const auto Remap = [&](ld::state& S)
+                {
+                    S.m_Id = M(S.m_Id); S.m_Parent = M(S.m_Parent); S.m_SubInitial = M(S.m_SubInitial); S.m_SubFallback = M(S.m_SubFallback);
+                    for (auto& B : S.m_BreakLock) B = M(B);
+                    for (auto& E : S.m_BlendFrom) E.m_From = M(E.m_From);
+                };
+                ld::state Top = *pCopy; Remap(Top); Top.m_Parent = Level; Top.m_Name += " copy";
+                for (auto& S : Inside) Remap(S);
+                const auto Pos = D.m_States.begin() + std::clamp(At, 0, int(D.m_States.size()));
+                Inside.insert(Inside.begin(), Top); D.m_States.insert(Pos, Inside.begin(), Inside.end());
             });
             m_Sel = { std::clamp(At, 0, int(Desc()->m_States.size()) - 1) };
         }
@@ -1995,6 +2012,13 @@ namespace xlocomotion_editor
             });
             m_S.ApplyEdits();
             return "added " + A + " in " + (Parent ? m_S.StateName(Parent) : std::string("the top table"));
+        }
+        case kind::dup:
+        {
+            GetArg(m_Parser, m_hA, A); const int r = StateRow(*pD, A); if (r < 0) return "LocoDuplicate: no state named " + A;
+            const auto Copy = pD->m_States[std::size_t(r)]; const std::size_t n0 = pD->m_States.size();
+            m_S.AddState(r + 1, &Copy); m_S.ApplyEdits();
+            return std::format("added {} ({} states copied)", m_S.Desc()->m_States[std::size_t(r + 1)].m_Name, m_S.Desc()->m_States.size() - n0);
         }
         case kind::del:
         {
