@@ -11,6 +11,9 @@
 
 namespace xlocomotion::motion
 {
+    // R245: start in step whose best plant lands more than 45 deg off (a clip with one plant has no choice) starts pose matched instead
+    inline constexpr float in_step_min_alike_v = 0.7071f;      // cos 45 deg
+
     // Bone b's channel over clip c: its position per frame by forward kinematics, the clip's root motion put back (an in-place clip's planted
     // foot slides back at the walk's speed otherwise; ponytail: the root's turn is not, curved clips detect less)
     template<class T_PKG, class T_BONES>
