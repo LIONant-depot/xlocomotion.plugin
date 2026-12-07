@@ -92,10 +92,12 @@ namespace xlocomotion::motion
         return A.m_bTrajectory && B.m_bTrajectory ? a + 1 : a;
     }
 
-    // The pose error (m, RMS) of starting the new clip at TNew, against the old clip's pose at Tb and where it heads; -1: unknown
-    inline float PoseErrorAt(const clip_poses& Old, float OldFPS, bool bOldLoop, double Tb, const clip_poses& New, float NewFPS, bool bNewLoop, float TNew) noexcept
+    // The pose error (m, RMS) of starting the new clip at TNew, against the old clip's pose at Tb and where it heads; -1: unknown.
+    // bBonesOnly: the bones alone, without the trajectory - the number a person reads as "cm off" (the choice weighs the trajectory too)
+    inline float PoseErrorAt(const clip_poses& Old, float OldFPS, bool bOldLoop, double Tb, const clip_poses& New, float NewFPS, bool bNewLoop, float TNew, bool bBonesOnly = false) noexcept
     {
-        const std::size_t m = Compared(Old, New); if (!m) return -1;
+        std::size_t m = Compared(Old, New); if (!m) return -1;
+        if (bBonesOnly) m = Old.m_Frames[0].size() - (Old.m_bTrajectory ? 1 : 0);
         const int n = int(Old.m_Frames.size()); int f = int(std::lround(Tb * OldFPS));
         f = bOldLoop ? ((f % n) + n) % n : std::clamp(f, 0, n - 1); const int f1 = bOldLoop ? (f + 1) % n : std::min(f + 1, n - 1);
         return xanimation::pose_match::ErrorAt(New.m_Frames, NewFPS, bNewLoop, int(std::lround(TNew * NewFPS)), std::span(Old.m_Frames[std::size_t(f)]).first(m), std::span(Old.m_Frames[std::size_t(f1)]).first(m));
@@ -117,19 +119,21 @@ namespace xlocomotion::motion
     // R245: where the entered clip starts. TIn: the in-step start (-1: none); bPoseMatch: the state asks for pose match. The in-step start
     // stays unless pose match fits better by in_step_pose_margin_v AND both clips have a trajectory (GroundedPoses): without one pose match
     // cannot see where the body goes - loco_start_ab 2026-12-08: Walk -> Stop_InPlace without its trajectory pose matched the stop's last
-    // frame in half the switches and skipped its stopping. m_Time -1: start at 0
+    // frame in half the switches and skipped its stopping. m_Time -1: start at 0. The errors are the bones' alone (what "cm off" shows); the
+    // choice is by the whole cost, the trajectory included
     struct start_choice { float m_Time = -1, m_InStepError = -1, m_PoseError = -1; bool m_bPoseMatched = false; };
     inline start_choice ChooseStart(float TIn, bool bPoseMatch, const clip_poses* pOld, float OldFPS, bool bOldLoop, double Tb, const clip_poses* pNew, float NewFPS, bool bNewLoop) noexcept
     {
         start_choice R; R.m_Time = TIn;
         if ((TIn < 0 && !bPoseMatch) || !pOld || !pNew) return R;
         float Err = -1; const float TP = PoseMatchStart(*pOld, OldFPS, bOldLoop, Tb, *pNew, NewFPS, bNewLoop, &Err);
-        if (TIn >= 0) R.m_InStepError = PoseErrorAt(*pOld, OldFPS, bOldLoop, Tb, *pNew, NewFPS, bNewLoop, TIn);
+        const float InCost = TIn >= 0 ? PoseErrorAt(*pOld, OldFPS, bOldLoop, Tb, *pNew, NewFPS, bNewLoop, TIn) : -1.0f;
+        if (TIn >= 0) R.m_InStepError = PoseErrorAt(*pOld, OldFPS, bOldLoop, Tb, *pNew, NewFPS, bNewLoop, TIn, true);
         if (TP < 0) return R;
-        R.m_PoseError = Err;
+        R.m_PoseError = PoseErrorAt(*pOld, OldFPS, bOldLoop, Tb, *pNew, NewFPS, bNewLoop, TP, true);
         // measuring the rule (A/B with the motion trace): XLION_LOCO_START=instep | pose forces one side; unset: by cost
         static const std::string Force = [] { const char* p = std::getenv("XLION_LOCO_START"); return std::string(p ? p : ""); }();
-        const bool bPose = TIn < 0 || (Force == "pose" ? true : Force == "instep" ? false : pOld->m_bTrajectory && pNew->m_bTrajectory && R.m_InStepError >= 0 && R.m_InStepError > Err + in_step_pose_margin_v);
+        const bool bPose = TIn < 0 || (Force == "pose" ? true : Force == "instep" ? false : pOld->m_bTrajectory && pNew->m_bTrajectory && InCost >= 0 && InCost > Err + in_step_pose_margin_v);
         if (bPose) { R.m_Time = TP; R.m_bPoseMatched = true; }
         return R;
     }

@@ -100,6 +100,8 @@ namespace xlocomotion_editor
     {
         session& m_S; explicit author_rows(session& S) : m_S(S) {}
         void Query(const tl::row_desc& R, const tl::query& Q, std::vector<tl::item>& Out) override;
+        float HeaderWidth(const tl::row_desc& R) override;
+        void  Header(const tl::row_desc& R, tl::document&, const ImRect& Box) override;
     };
     enum : std::uint64_t { arow_clip = 1, arow_events = 2, arow_exit = 3, arow_blend = 4, arow_rhythm = 100, arow_from = 200 };
 
@@ -112,7 +114,7 @@ namespace xlocomotion_editor
     // The preview run, driven from the console (tests, the AI): queries, never undoable, never dirty the resource
     struct run_cmd : xundo::query_command_base
     {
-        enum class kind { input, step, trace, restart, select, stop, rhythm, exit, timeline, open, add, del, blend, newinput, function, script };
+        enum class kind { input, step, trace, restart, select, stop, rhythm, exit, timeline, open, add, del, blend, newinput, function, script, events };
         session& m_S; kind m_Kind; const char* m_pHelp;
         xcmdline::parser::handle m_hA, m_hB, m_hC, m_hD, m_hE, m_hF;
         run_cmd(xundo::system& System, session& S, kind K, const char* pName, const char* pHelp) noexcept
@@ -135,6 +137,7 @@ namespace xlocomotion_editor
             if (m_Kind == kind::function) { m_hA = m_Parser.addOption("Input", "The input's name", true, 1); m_hB = m_Parser.addOption("Do", "new: give it a function (a stub returning its Default, a System writing it in the game) | open: open it in Visual Scripting; none: say which it has", false, 1); }
             if (m_Kind == kind::script) { m_hA = m_Parser.addOption("State", "The state's name", true, 1); m_hB = m_Parser.addOption("Event", "Enter | Exit | Update", true, 1); m_hC = m_Parser.addOption("Do", "add: a function for it in the Locomotion's script (made if none; a System on the Locomotion run when the event fired) | open: the script at that function | remove; none: say what it has", false, 1); m_hD = m_Parser.addOption("Writes", "With -Do new: the input the stub writes back to its Default (default: the first trigger or bool)", false, 1); }
             if (m_Kind == kind::newinput) { m_hA = m_Parser.addOption("Name", "The new input's name", true, 1); m_hB = m_Parser.addOption("Type", "Float (default) | Bool | Int", false, 1); }
+            if (m_Kind == kind::events) m_hA = m_Parser.addOption("State", "The state whose clip's events to edit", true, 1);
         }
         std::string Query() noexcept override;
     };
@@ -159,6 +162,7 @@ namespace xlocomotion_editor
         run_cmd m_CmdFunc   { m_Undo, *this, run_cmd::kind::function, "LocoFunction", "An input's visual-script function: its name, or -Do new (a stub returning its Default whose System writes it into the Locomotion component in the game) / -Do open. Usage: LocoFunction -Input Speed [-Do new|open]" };
         run_cmd m_CmdScript { m_Undo, *this, run_cmd::kind::script,  "LocoScript",  "A state's function for an event in the Locomotion's one script (R233, R240): what it is and when it runs, or -Do add (a System on the Locomotion run when the event fired; the stub writes one input back to its Default) / open / remove. Usage: LocoScript -State Jump -Event Enter [-Do add|open|remove] [-Writes <input>]" };
         run_cmd m_CmdNewIn  { m_Undo, *this, run_cmd::kind::newinput, "LocoNewInput", "Adds an input (an undoable edit; it shows in Input Watch). Usage: LocoNewInput -Name DirX [-Type Float|Bool|Int]" };
+        run_cmd m_CmdEvents { m_Undo, *this, run_cmd::kind::events,  "LocoEvents",  "Opens the package's editor at a state's clip, where its events are edited (the Timeline's Events row button). Usage: LocoEvents -State Stop" };
 
         // the preview (the Skin editor's runtime, reused)
         xgeom_skin_editor::preview::runtime         m_Preview;
@@ -184,7 +188,7 @@ namespace xlocomotion_editor
         std::map<std::uint64_t, xanimation::rhythm::track> m_Tracks;     // (clip << 32 | bone name hash) -> the channel baked over the clip
         std::map<int, xlocomotion::motion::clip_poses> m_Poses;           // clip -> each frame's grounded bone positions (+ trajectory: pose match)
         float                                       m_InStepAlike = 1;  // started in step: how alike the plant it chose lands (cosine, R244)
-        float                                       m_InStepError = -1; // the in-step start's pose error (m, RMS; R245: pose match wins only by a margin)
+        float                                       m_InStepError = -1; // the in-step start's pose error, the bones' (m, RMS; R245: pose match wins only by a margin of the whole cost)
         float                                       m_MatchError = -1;  // the active state started pose matched: its error (m, RMS); -1: it did not
         std::function<void(xproperty::inspector&, const xproperty::type::object&, void*, std::string_view, const xproperty::any&, bool&)> m_OnDescCustom;
         std::string                                 m_PreviewNote;
@@ -403,18 +407,23 @@ namespace xlocomotion_editor
         struct clip_entry { std::uint64_t m_Id; std::string m_Name; std::vector<std::string> m_Events; std::vector<clip_event> m_Ev; };
         std::vector<clip_entry>                     m_ClipList;
         std::uint64_t                               m_ClipListOf = ~0ull;
+        std::wstring                                m_ClipListPath;         // the package's Descriptor.txt (the events are read from it)
+        std::filesystem::file_time_type             m_ClipListTime{};
+        std::chrono::steady_clock::time_point       m_ClipListNext{};
         const std::vector<clip_entry>& Clips() noexcept
         {
             auto* pD = Desc(); const std::uint64_t Pkg = pD ? pD->m_Package.m_Instance.m_Value : 0;
             if (Pkg == m_ClipListOf) return m_ClipList;
-            m_ClipListOf = Pkg; m_ClipList.clear();
+            m_ClipListOf = Pkg; m_ClipList.clear(); m_ClipListPath.clear();
             if (!Pkg) return m_ClipList;
             std::wstring Info;
             xresource::full_guid G; G.m_Instance = pD->m_Package.m_Instance; G.m_Type = pD->m_Package.m_Type;
             xresource_editor::g_LibMgr.getNodeInfo(m_Document.m_LibraryGuid, G, [&](xresource_editor::library_db::info_node& N) { Info = N.m_Path; });
             if (Info.empty()) return m_ClipList;
+            m_ClipListPath = (std::filesystem::path(Info).parent_path() / L"Descriptor.txt").wstring();
+            { std::error_code Er; m_ClipListTime = std::filesystem::last_write_time(m_ClipListPath, Er); }
             xanim_package_desc::descriptor PD; xproperty::settings::context C;
-            if (PD.Serialize(true, (std::filesystem::path(Info).parent_path() / L"Descriptor.txt").wstring(), C)) return m_ClipList;
+            if (PD.Serialize(true, m_ClipListPath, C)) return m_ClipList;
             for (auto& S : PD.m_ImportSources) for (auto& Clip : S.m_Clips) if (!Clip.m_bDelete)
             {
                 clip_entry E{ xanim_package_desc::ClipId(S, Clip), Clip.m_Name };
@@ -629,6 +638,11 @@ namespace xlocomotion_editor
         {
             if (m_Document.isLoaded() && m_Document.m_bDirty) ApplyEdits();
             if (auto* p = Desc()) for (auto& R : p->m_Rhythms) if (!R.m_Id) { R.m_Id = p->m_NextId++; m_Document.m_bDirty = true; }   // a channel added in the panel gets its id
+            if (const auto Now = std::chrono::steady_clock::now(); !m_ClipListPath.empty() && Now >= m_ClipListNext)
+            {   // the package's editor saves the events: read them again when its Descriptor.txt changed (looked at once a second, here: no pointer into the list is held)
+                m_ClipListNext = Now + std::chrono::seconds(1);
+                std::error_code Er; if (std::filesystem::last_write_time(m_ClipListPath, Er) != m_ClipListTime) m_ClipListOf = ~0ull;
+            }
             const float Dt = std::min(ImGui::GetIO().DeltaTime, 0.1f) * m_Speed;
             if (m_Play == play::playing && m_iInspect < 0)
             {
@@ -1180,11 +1194,26 @@ namespace xlocomotion_editor
         {
             if (F.empty()) return "no script";
             xresource::full_guid G; G.m_Instance = F.m_Instance; G.m_Type = F.m_Type;
+            return OpenEditor(G) ? std::string{} : "its editor did not open";
+        }
+        // Another resource's editor (opened, or brought to the front); nullptr: it did not open
+        xeditor::resource_editor* OpenEditor(xresource::full_guid G) noexcept
+        {
             auto* pHost = xeditor::host::current(); auto* pEditors = pHost ? pHost->find<xeditor::open_resource_editors>() : nullptr;
-            if (!pEditors) return "no editor host";
+            if (!pEditors) return nullptr;
             auto Library = xeditor::open_resource_editors::FindLibraryOf(G); if (Library.empty()) Library = m_Document.m_LibraryGuid;
             auto* p = pEditors->Open(G, Library);
-            return p && p->isLoaded() ? std::string{} : "its editor did not open";
+            return p && p->isLoaded() ? p : nullptr;
+        }
+        // A clip's events are the package's: its editor opens at that clip (its SelectClip command), where they are edited
+        std::string OpenClipEvents(std::uint64_t Clip) noexcept
+        {
+            auto* pD = Desc(); if (!pD || !pD->m_Package.m_Instance.m_Value) return "no package";
+            const auto Name = ClipName(Clip); if (Name.empty()) return "the state has no clip";
+            xresource::full_guid G; G.m_Instance = pD->m_Package.m_Instance; G.m_Type = pD->m_Package.m_Type;
+            auto* p = OpenEditor(G); if (!p) return "the package's editor did not open";
+            auto R = xeditor::host::current()->run_on(p->getUndo(), "SelectClip -Name \"" + Name + "\"");
+            return R.starts_with("SelectClip: selected") ? std::string{} : R;
         }
         // A new function for input i: the stub (returns the Default), bound as a System on the Locomotion component; the input then names it
         std::string NewFunction(int i) noexcept
@@ -1993,6 +2022,13 @@ namespace xlocomotion_editor
             const auto F = pS->Entry(k);
             return std::format("{} {}: {} - function {} in {}, runs when {}{}", A, session::ScriptEventName(E), For, F.m_Name, m_S.ScriptName(), F.m_System.m_When, Do == "open" ? " (opened)" : "");
         }
+        case kind::events:
+        {
+            GetArg(m_Parser, m_hA, A); const int r = StateRow(*pD, A); if (r < 0) return "LocoEvents: no state named " + A;
+            const auto Clip = pD->m_States[std::size_t(r)].m_Clip;
+            if (auto E = m_S.OpenClipEvents(Clip); !E.empty()) return "LocoEvents: " + E;
+            return std::format("{}: the package's editor is open at {}", A, m_S.ClipName(Clip));
+        }
         case kind::newinput:
         {
             GetArg(m_Parser, m_hA, A); GetArg(m_Parser, m_hB, B);
@@ -2062,7 +2098,7 @@ namespace xlocomotion_editor
             const auto R = O.m_Ref.m_Row;
             const bool bOk = R == arow_exit ? S.m_Exit == st::exit_kind::at_end && O.m_Kind == 'k'
                            : R == arow_blend || (R >= arow_from && R < arow_from + S.m_BlendFrom.size()) ? O.m_Kind == 's' : false;
-            if (!bOk) return "only the exit (at its end) and the blends are dragged here; the events are the package's";
+            if (!bOk) return "only the exit (at its end) and the blends are dragged here; the events are the package's (the Events row's Edit button opens it)";
         }
         m_S.Edit("Timeline edit", [&](ld::descriptor& D)
         {
@@ -2077,6 +2113,19 @@ namespace xlocomotion_editor
         });
         m_S.ApplyEdits();
         return {};
+    }
+    // the Events row: an Edit button opens the package's editor at this clip (the events are edited there)
+    inline float author_rows::HeaderWidth(const tl::row_desc& R) { return R.m_Id == arow_events ? 44.0f : 0.0f; }
+    inline void  author_rows::Header(const tl::row_desc& R, tl::document&, const ImRect& Box)
+    {
+        auto* pD = m_S.Desc(); if (R.m_Id != arow_events || !pD || m_S.m_Sel.m_Row < 0 || m_S.m_Sel.m_Row >= int(pD->m_States.size())) return;
+        const auto Clip = pD->m_States[m_S.m_Sel.m_Row].m_Clip;
+        ImGui::SetCursorScreenPos(Box.Min);
+        ImGui::BeginDisabled(!Clip);
+        if (ImGui::Button("Edit##events", Box.GetSize())) { const auto E = m_S.OpenClipEvents(Clip); m_S.m_ATL.m_Reply = E.empty() ? "the package's editor is open at " + m_S.ClipName(Clip) : E; }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            xeditor::hint::Draw({ "Edit the events", Clip ? std::format("Opens the animation package's editor at {}: its events are edited there, and this row follows", m_S.ClipName(Clip)) : std::string("The state plays no clip") });
     }
     inline void author_rows::Query(const tl::row_desc& R, const tl::query&, std::vector<tl::item>& Out)
     {
