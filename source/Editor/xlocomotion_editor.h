@@ -536,7 +536,7 @@ namespace xlocomotion_editor
             if (ImGui::Selectable("at the clip's start", !Cur)) Set(0);
             for (auto& R : pD->m_Rhythms) if (ImGui::Selectable(("in step with " + R.m_Name).c_str(), R.m_Id == Cur)) { Set(R.m_Id); break; }
             if (ImGui::Selectable("pose matched", Cur == ld::start_pose_match_v)) Set(ld::start_pose_match_v);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The clip starts at its frame whose pose - and where it is heading - is nearest the character's at the switch");
+            if (ImGui::IsItemHovered()) xeditor::hint::Draw({ "Pose matched", "The clip starts at its frame whose pose - and where it is heading - is nearest the character's at the switch" });
             if (pD->m_Rhythms.empty()) ImGui::TextDisabled("No rhythm channels: add them in the Descriptor panel (Rhythms)");
             ImGui::EndCombo();
         }
@@ -1823,7 +1823,6 @@ namespace xlocomotion_editor
         void RenderDebug() noexcept
         {
             if (m_Trace.empty()) { ImGui::TextDisabled("The run's history appears here: press Play (or Step). Scrub it to see any tick's decision in the Conditions table."); return; }
-            if (ImGui::IsWindowFocused() && ImGui::IsKeyPressed(ImGuiKey_Escape)) m_iInspect = -1;
             const float H = std::max(80.0f, ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 2);
             m_TL.m_HeaderWidth = 150; m_Tr.m_Time = (m_iInspect < 0 ? tl::tick(m_Trace.size()) : tl::tick(m_iInspect + 1)) * tl_per_tick_v;
             (void)tl::Draw(m_TL, m_Tr, m_Doc, m_Types, ImVec2(0, H));
