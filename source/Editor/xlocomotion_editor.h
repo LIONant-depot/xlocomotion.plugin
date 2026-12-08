@@ -2,7 +2,7 @@
 #define XLOCOMOTION_EDITOR_H
 #pragma once
 
-// The Locomotion Editor (D:\LIONant\xLION_Docs design: locomotion_editor_design_2026-12-06.md, "Layout v2", R231: local and in context).
+// The Locomotion Editor (layout v2: everything is edited locally, in context).
 // One resource, its own window; a person edits a thing where it is shown, one place per job:
 //   Conditions (left): rows are states, the top row wins; columns: the state's name, Exit, one per input. A condition cell is green
 //     while true, red while false; the winning row is green. Click a cell: blue outline, its operator and value edited in the cell.
