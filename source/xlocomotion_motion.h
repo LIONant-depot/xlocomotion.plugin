@@ -92,28 +92,38 @@ namespace xlocomotion::motion
         return A.m_bTrajectory && B.m_bTrajectory ? a + 1 : a;
     }
 
+    // The old clip's frame and the one after it, how fast it moves. At the last frame of a clip that does not loop: the two before it, and Late, how much later the pose is
+    // than they say. (With itself for its next one a clip at its end stood still, and the new one was entered at its slowest moment: out of a roll on the wrong foot, 2026-12-25)
+    struct now_frames { int m_Now = 0, m_Next = 0; float m_Late = 0; };
+    inline now_frames NowFrames(int n, float FPS, bool bLoop, double T) noexcept
+    {
+        const int f = int(std::lround(T * FPS));
+        if (bLoop) { const int a = ((f % n) + n) % n; return { a, (a + 1) % n, 0.0f }; }
+        const int a = std::clamp(f, 0, n - 1);
+        return a + 1 < n || n < 2 ? now_frames{ a, std::min(a + 1, n - 1), 0.0f } : now_frames{ n - 2, n - 1, 1.0f / std::max(1.0f, FPS) };
+    }
+
     // The pose error (m, RMS) of starting the new clip at TNew, against the old clip's pose at Tb and where it heads; -1: unknown.
     // bBonesOnly: the bones alone, without the trajectory - the number a person reads as "cm off" (the choice weighs the trajectory too)
-    inline float PoseErrorAt(const clip_poses& Old, float OldFPS, bool bOldLoop, double Tb, const clip_poses& New, float NewFPS, bool bNewLoop, float TNew, bool bBonesOnly = false) noexcept
+    inline float PoseErrorAt(const clip_poses& Old, float OldFPS, bool bOldLoop, double Tb, const clip_poses& New, float NewFPS, bool bNewLoop, float TNew, bool bBonesOnly = false, float Turn = 0) noexcept
     {
         std::size_t m = Compared(Old, New); if (!m) return -1;
         if (bBonesOnly) m = Old.m_Frames[0].size() - (Old.m_bTrajectory ? 1 : 0);
-        const int n = int(Old.m_Frames.size()); int f = int(std::lround(Tb * OldFPS));
-        f = bOldLoop ? ((f % n) + n) % n : std::clamp(f, 0, n - 1); const int f1 = bOldLoop ? (f + 1) % n : std::min(f + 1, n - 1);
-        return xanimation::pose_match::ErrorAt(New.m_Frames, NewFPS, bNewLoop, int(std::lround(TNew * NewFPS)), std::span(Old.m_Frames[std::size_t(f)]).first(m), std::span(Old.m_Frames[std::size_t(f1)]).first(m));
+        const auto [f, f1, Late] = NowFrames(int(Old.m_Frames.size()), OldFPS, bOldLoop, Tb);
+        return xanimation::pose_match::ErrorAt(New.m_Frames, NewFPS, bNewLoop, int(std::lround((TNew - Late) * NewFPS)), std::span(Old.m_Frames[std::size_t(f)]).first(m), std::span(Old.m_Frames[std::size_t(f1)]).first(m), 0.1f, Turn);
     }
 
     // Where a clip entered pose matched starts: the old clip's pose at time Tb (and its next frame: where it heads) searched in the new one
     // (seconds; -1: no match). Error: the match's error (m, RMS)
-    inline float PoseMatchStart(const clip_poses& Old, float OldFPS, bool bOldLoop, double Tb, const clip_poses& New, float NewFPS, bool bNewLoop, float* pError = nullptr) noexcept
+    inline float PoseMatchStart(const clip_poses& Old, float OldFPS, bool bOldLoop, double Tb, const clip_poses& New, float NewFPS, bool bNewLoop, float* pError = nullptr, bool bBonesOnly = false, float Turn = 0) noexcept
     {
-        const std::size_t m = Compared(Old, New); if (!m) return -1;
-        const int n = int(Old.m_Frames.size()); int f = int(std::lround(Tb * OldFPS));
-        f = bOldLoop ? ((f % n) + n) % n : std::clamp(f, 0, n - 1); const int f1 = bOldLoop ? (f + 1) % n : std::min(f + 1, n - 1);
-        const auto M = xanimation::pose_match::Best(New.m_Frames, NewFPS, bNewLoop, std::span(Old.m_Frames[std::size_t(f)]).first(m), std::span(Old.m_Frames[std::size_t(f1)]).first(m), 0.1f, pose_match_ignore_end_v);
+        std::size_t m = Compared(Old, New); if (!m) return -1;
+        if (bBonesOnly) m = Old.m_Frames[0].size() - (Old.m_bTrajectory ? 1 : 0);
+        const auto [f, f1, Late] = NowFrames(int(Old.m_Frames.size()), OldFPS, bOldLoop, Tb);
+        const auto M = xanimation::pose_match::Best(New.m_Frames, NewFPS, bNewLoop, std::span(Old.m_Frames[std::size_t(f)]).first(m), std::span(Old.m_Frames[std::size_t(f1)]).first(m), 0.1f, pose_match_ignore_end_v, Turn);
         if (M.m_Frame < 0) return -1;
         if (pError) *pError = M.m_Error;
-        return float(M.m_Time);
+        const float t = float(M.m_Time) + Late, Len = float(New.m_Frames.size()) / std::max(1.0f, NewFPS); return bNewLoop && t >= Len ? t - Len : t;
     }
 
     // R245: where the entered clip starts. TIn: the in-step start (-1: none); bPoseMatch: the state asks for pose match. The in-step start
@@ -121,19 +131,23 @@ namespace xlocomotion::motion
     // cannot see where the body goes - loco_start_ab 2026-12-08: Walk -> Stop_InPlace without its trajectory pose matched the stop's last
     // frame in half the switches and skipped its stopping. m_Time -1: start at 0. The errors are the bones' alone (what "cm off" shows); the
     // choice is by the whole cost, the trajectory included
+    // bBonesOnly: by the bones alone. For a loop that goes the same way at every moment: where the body heads tells its moments apart by the little its speed changes in a
+    // step, and out of a faster clip (a jump, a roll) every one of them was entered at its fastest frame, whatever the feet did. The poses are laid on each other, turned up to
+    // turned_apart_v: a roll that ends 15 degrees off its way fitted no moment of a run, and any (2026-12-25)
+    inline constexpr float turned_apart_v = 0.5236f;
     struct start_choice { float m_Time = -1, m_InStepError = -1, m_PoseError = -1; bool m_bPoseMatched = false; };
-    inline start_choice ChooseStart(float TIn, bool bPoseMatch, const clip_poses* pOld, float OldFPS, bool bOldLoop, double Tb, const clip_poses* pNew, float NewFPS, bool bNewLoop) noexcept
+    inline start_choice ChooseStart(float TIn, bool bPoseMatch, const clip_poses* pOld, float OldFPS, bool bOldLoop, double Tb, const clip_poses* pNew, float NewFPS, bool bNewLoop, bool bBonesOnly = false) noexcept
     {
         start_choice R; R.m_Time = TIn;
         if ((TIn < 0 && !bPoseMatch) || !pOld || !pNew) return R;
-        float Err = -1; const float TP = PoseMatchStart(*pOld, OldFPS, bOldLoop, Tb, *pNew, NewFPS, bNewLoop, &Err);
-        const float InCost = TIn >= 0 ? PoseErrorAt(*pOld, OldFPS, bOldLoop, Tb, *pNew, NewFPS, bNewLoop, TIn) : -1.0f;
+        float Err = -1; const float TP = PoseMatchStart(*pOld, OldFPS, bOldLoop, Tb, *pNew, NewFPS, bNewLoop, &Err, bBonesOnly, bBonesOnly ? turned_apart_v : 0.0f);
+        const float InCost = TIn >= 0 ? PoseErrorAt(*pOld, OldFPS, bOldLoop, Tb, *pNew, NewFPS, bNewLoop, TIn, bBonesOnly, bBonesOnly ? turned_apart_v : 0.0f) : -1.0f;
         if (TIn >= 0) R.m_InStepError = PoseErrorAt(*pOld, OldFPS, bOldLoop, Tb, *pNew, NewFPS, bNewLoop, TIn, true);
         if (TP < 0) return R;
         R.m_PoseError = PoseErrorAt(*pOld, OldFPS, bOldLoop, Tb, *pNew, NewFPS, bNewLoop, TP, true);
         // measuring the rule (A/B with the motion trace): XLION_LOCO_START=instep | pose forces one side; unset: by cost
         static const std::string Force = [] { const char* p = std::getenv("XLION_LOCO_START"); return std::string(p ? p : ""); }();
-        const bool bPose = TIn < 0 || (Force == "pose" ? true : Force == "instep" ? false : pOld->m_bTrajectory && pNew->m_bTrajectory && InCost >= 0 && InCost > Err + in_step_pose_margin_v);
+        const bool bPose = TIn < 0 || (Force == "pose" ? true : Force == "instep" ? false : (bBonesOnly || (pOld->m_bTrajectory && pNew->m_bTrajectory)) && InCost >= 0 && InCost > Err + in_step_pose_margin_v);
         if (bPose) { R.m_Time = TP; R.m_bPoseMatched = true; }
         return R;
     }
